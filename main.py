@@ -429,7 +429,7 @@ class Window(QMainWindow):
     TITLE='PCB DRILL MASTER | 검증용 프로토타입'
     HL_COLOR='#ffffff'; MOVE_MAX=5000; BASE_COLOR='#4dd2ff'; LAYER_COLORS=['#ff9f43','#e056fd','#2ed573','#ffd32a','#ff6b6b','#a29bfe']
     def load(self):
-        p,_=QFileDialog.getOpenFileName(self,'드릴 파일 열기','','Drill (*.txt *.drl *.nc *.cnc);;All (*)')
+        p,_=QFileDialog.getOpenFileName(self,'드릴 파일 열기','','All (*)')   # 확장자가 제각각이라 항상 모든 파일 표시
         if p: self.load_path(p)
     def load_path(self,p):
         try:
@@ -444,7 +444,7 @@ class Window(QMainWindow):
             self.load_path(str(self.path)); self.statusBar().showMessage(f'{label}(으)로 다시 읽음: {self.path.name}')
         else: self.statusBar().showMessage(f'다음에 여는 파일부터 적용: {label}')
     def overlay(self):
-        p,_=QFileDialog.getOpenFileName(self,'비교 파일')
+        p,_=QFileDialog.getOpenFileName(self,'비교 파일 (겹쳐 보기)','','All (*)')
         if p: self.overlay_path(p)
     def overlay_path(self,p):
         try:
