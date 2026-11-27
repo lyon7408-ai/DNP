@@ -8,6 +8,25 @@ from PySide6.QtCore import Qt, QAbstractTableModel, QModelIndex, QItemSelection,
 from PySide6.QtGui import QColor, QPen, QBrush, QPainter, QAction, QActionGroup, QPolygonF, QPainterPath, QShortcut, QKeySequence
 
 UNIT_MODES={'auto':'자동','mm':'mm (METRIC)','inch':'inch'}
+ZERO_MODES={'auto':'자동 판별','TZ':'TZ (앞자리 0 생략)','LZ':'LZ (뒷자리 0 생략)'}
+def guess_zero(lines):
+    """LZ/TZ 지정이 없을 때 정수 좌표의 모양으로 판별 → (zero, 설명, 최대 자릿수).
+    LZ(앞 0 유지·뒤 0 생략)면 0으로 시작하는 좌표가 있고 0으로 끝나는 좌표는 거의 없음, TZ(뒤 0 유지·앞 0 생략)는 그 반대."""
+    lead=trail=0; maxlen=0
+    for raw in lines:
+        st=_strip(raw)
+        if not re.fullmatch(r'(?:T\d+)?(?:M02)?(?:X[+-]?[\d.]+)?(?:Y[+-]?[\d.]+)?(?:M\d+)*',st): continue
+        for v in re.findall(r'[XY][+-]?(\d+)(?![\d.])',st):
+            maxlen=max(maxlen,len(v))
+            if len(v)>1 and set(v)!={'0'}:
+                if v[0]=='0': lead+=1
+                if v[-1]=='0': trail+=1
+    if lead and not trail: return 'LZ',f'0으로 시작하는 좌표 {lead:,}개, 0으로 끝나는 좌표 없음 → LZ',maxlen
+    if trail and not lead: return 'TZ',f'0으로 끝나는 좌표 {trail:,}개, 0으로 시작하는 좌표 없음 → TZ',maxlen
+    if lead or trail:
+        z='LZ' if lead>trail else 'TZ'
+        return z,f'0으로 시작 {lead:,}개 / 0으로 끝 {trail:,}개 — 판별이 불확실함, 더 많은 쪽 {z}로 처리',maxlen
+    return 'TZ','판별 근거 없음(좌표에 앞뒤 0이 없음) → Excellon 기본값 TZ',maxlen
 REP_MODES={'auto':'자동 판별','abs':'원본 기준 (절대)','cum':'누적 (직전 반복 기준)'}
 def _strip(raw): return re.sub(r'\(.*?\)','',raw.strip().upper()).split(';')[0].strip()
 def guess_unit(lines):
@@ -36,7 +55,7 @@ def _choose_rep(offs):
         steps={key((b[0]-a[0],b[1]-a[1])) for a,b in zip(allp,allp[1:])}
         return (dup,len(steps))
     return 'abs' if score(pos('abs'))<=score(pos('cum')) else 'cum'
-def parse(path,unit_mode='auto',rep_mode='auto'):
+def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto'):
     """Excellon 파서. (holes, warnings) 반환. 해석이 불확실하면 조용히 넘기지 않고 에러 또는 경고.
     unit_mode: auto(선언 우선, 없으면 추정)/mm/inch — 파일 선언보다 우선.  rep_mode: auto/abs/cum — M02 반복이 2회 이상일 때."""
     lines=Path(path).read_text(encoding='utf-8-sig').splitlines()
@@ -46,6 +65,8 @@ def parse(path,unit_mode='auto',rep_mode='auto'):
         if key not in warned: warned.add(key); warn.append(msg)
     forced={'mm':1.0,'inch':25.4}.get(unit_mode)
     if forced: unit=forced; w('uforce',f'단위를 {UNIT_MODES[unit_mode]}로 지정해서 읽음 (파일의 단위 선언 무시)')
+    zforced=zero_mode if zero_mode in ('LZ','TZ') else None; fmt_default=False; zmax=0
+    if zforced: zero=zforced; w('zforce',f'0 생략 방식을 {ZERO_MODES[zforced]}로 지정해서 읽음 (파일의 LZ/TZ 선언 무시)')
     def need_unit(n):
         nonlocal unit
         if unit is None:
@@ -53,14 +74,17 @@ def parse(path,unit_mode='auto',rep_mode='auto'):
             w('uguess',f'{n}: 공구/좌표보다 앞에 단위 선언이 없음 — {why} ({"mm" if unit==1.0 else "inch"}) · 다르면 파일 > 단위 지정해서 다시 열기')
     rec=None; pat=None; pat_tool=None; block=None; blocks=[]   # 스텝앤리피트 상태 (반복은 끝에서 한꺼번에 전개)
     def conv(v,n):
-        nonlocal fmt
+        nonlocal fmt,zero,fmt_default,zmax
         if '.' in v: return float(v)
-        if not zero: raise ValueError(f'{n}: 정수 좌표인데 LZ/TZ 지정 없음')
+        if not zero:
+            zero,why,zmax=guess_zero(lines)
+            w('zguess',f'{n}: 정수 좌표인데 LZ/TZ 지정 없음 — {why} · 다르면 파일 > 0 생략 방식 지정해서 다시 열기')
         if not fmt:
-            fmt=(3,3) if unit==1.0 else (2,4)
-            warn.append(f'{n}: 자릿수 지정이 없어 기본값 {fmt[0]}:{fmt[1]} 가정 — 원본 좌표와 반드시 대조')
+            fmt=(3,3) if unit==1.0 else (2,4); fmt_default=True
+            if zero=='LZ' and zmax>sum(fmt): fmt=(zmax-fmt[1],fmt[1])          # LZ는 전체 자릿수가 중요 → 가장 긴 좌표에 맞춤
+            warn.append(f'{n}: 자릿수 지정이 없어 {fmt[0]}:{fmt[1]} 가정 — 원본 좌표와 반드시 대조')
         sign=-1 if v.startswith('-') else 1; digits=v.lstrip('+-')
-        if len(digits)>sum(fmt): raise ValueError(f'{n}: 좌표 길이 오류')
+        if len(digits)>sum(fmt) and not (zero=='TZ' and fmt_default): raise ValueError(f'{n}: 좌표 길이 오류 (자릿수 {fmt[0]}:{fmt[1]}보다 김)')
         if zero=='LZ': digits=digits.ljust(sum(fmt),'0')
         return sign*int(digits)/10**fmt[1]
     for n,raw in enumerate(lines,1):
@@ -72,7 +96,8 @@ def parse(path,unit_mode='auto',rep_mode='auto'):
         if s.startswith(('METRIC','INCH')):
             if not forced: unit=1.0 if s.startswith('METRIC') else 25.4
             for tok in (t.strip() for t in s.split(',')[1:]):
-                if tok in ('LZ','TZ'): zero=tok
+                if tok in ('LZ','TZ'):
+                    if not zforced: zero=tok
                 else:
                     m=re.fullmatch(r'(0+)\.(0+)',tok)
                     if m: fmt=(len(m[1]),len(m[2]))
@@ -272,8 +297,8 @@ class Window(QMainWindow):
             for label,fn in actions:
                 a=QAction(label,self); a.triggered.connect(lambda checked=False,f=fn:f()); menu.addAction(a)
         # ---- 읽기 해석 옵션: 단위 / 스텝앤리피트 (바꾸면 현재 파일을 다시 읽음) ----
-        self.unit_mode='auto'; self.rep_mode='auto'; file_menu.addSeparator()
-        for title,attr,modes in (('단위 지정해서 다시 열기',"unit_mode",UNIT_MODES),('스텝앤리피트 해석 바꿔서 다시 열기',"rep_mode",REP_MODES)):
+        self.unit_mode='auto'; self.rep_mode='auto'; self.zero_mode='auto'; file_menu.addSeparator()
+        for title,attr,modes in (('단위 지정해서 다시 열기',"unit_mode",UNIT_MODES),('0 생략 방식 지정해서 다시 열기',"zero_mode",ZERO_MODES),('스텝앤리피트 해석 바꿔서 다시 열기',"rep_mode",REP_MODES)):
             sub=file_menu.addMenu(title); g=QActionGroup(self); g.setExclusive(True)
             for mode,label in modes.items():
                 a=QAction(label,self); a.setCheckable(True); a.setChecked(mode=='auto')
@@ -362,12 +387,12 @@ class Window(QMainWindow):
         if p: self.load_path(p)
     def load_path(self,p):
         try:
-            h,w=parse(p,self.unit_mode,self.rep_mode); self.snap(); self.h=h; self.original=[r[:] for r in h]; self.path=Path(p); self.over=[]; self.warnings=w
+            h,w=parse(p,self.unit_mode,self.rep_mode,self.zero_mode); self.snap(); self.h=h; self.original=[r[:] for r in h]; self.path=Path(p); self.over=[]; self.warnings=w
             self.setWindowTitle(f'{self.TITLE} — {Path(p).name}'); self.refresh(); self.fit(); self.show_info()
         except Exception as e: self.error(e)
     def set_read_mode(self,attr,mode):
         setattr(self,attr,mode)
-        label=(UNIT_MODES if attr=='unit_mode' else REP_MODES)[mode]
+        label={'unit_mode':UNIT_MODES,'zero_mode':ZERO_MODES,'rep_mode':REP_MODES}[attr][mode]
         if self.path and self.path.is_file():
             if self.h!=self.original and QMessageBox.question(self,'다시 열기',f'편집한 내용이 있습니다. "{label}"(으)로 다시 읽으면 편집 내용은 사라집니다(실행 취소로 복구 가능). 계속할까요?')!=QMessageBox.Yes: return
             self.load_path(str(self.path)); self.statusBar().showMessage(f'{label}(으)로 다시 읽음: {self.path.name}')
@@ -377,7 +402,7 @@ class Window(QMainWindow):
         if p: self.overlay_path(p)
     def overlay_path(self,p):
         try:
-            h,w=parse(p,self.unit_mode,self.rep_mode); self.snap(); k=len(self.over); self.over=self.over+[{'name':Path(p).name,'holes':h,'color':self.LAYER_COLORS[k%len(self.LAYER_COLORS)]}]; self.warnings=self.warnings+[f'[겹쳐보기 {k+1}] '+x for x in w]; self.refresh(); self.fit(); self.show_info()
+            h,w=parse(p,self.unit_mode,self.rep_mode,self.zero_mode); self.snap(); k=len(self.over); self.over=self.over+[{'name':Path(p).name,'holes':h,'color':self.LAYER_COLORS[k%len(self.LAYER_COLORS)]}]; self.warnings=self.warnings+[f'[겹쳐보기 {k+1}] '+x for x in w]; self.refresh(); self.fit(); self.show_info()
         except Exception as e: self.error(e)
     # ---- 파일 드래그 앤 드롭 ----
     def dragEnterEvent(self,e):
