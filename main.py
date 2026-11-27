@@ -40,21 +40,41 @@ def guess_unit(lines):
     if not cs: return 25.4,'단위·공구 정보 없음 → Excellon 기본값 inch'
     mx=max(cs)
     return (25.4,f'단위 선언 없음 → 최대 공구 C{mx:g} < 0.3 이므로 inch로 추정') if mx<0.3 else (1.0,f'단위 선언 없음 → 최대 공구 C{mx:g} ≥ 0.3 이므로 mm로 추정')
-def _choose_rep(offs):
-    """한 패턴의 반복 오프셋 [(dx,dy,mx,my)] 해석: 원본 기준(abs) / 누적(cum).
-    1) 반복 위치가 겹치는(중복 홀이 생기는) 해석은 배제  2) 반복 간격이 더 일정한 해석  3) 동률이면 원본 기준."""
-    def pos(mode):
-        out=[]; cx=cy=0.0
-        for dx,dy,_,_ in offs:
-            if mode=='cum': cx+=dx; cy+=dy; out.append((cx,cy))
-            else: out.append((dx,dy))
-        return out
-    def score(P):
-        key=lambda p:(round(p[0],4),round(p[1],4))
-        allp=[(0.0,0.0)]+P; dup=len(allp)-len({key(p) for p in allp})
-        steps={key((b[0]-a[0],b[1]-a[1])) for a,b in zip(allp,allp[1:])}
-        return (dup,len(steps))
-    return 'abs' if score(pos('abs'))<=score(pos('cum')) else 'cum'
+def _rep_D(offs,mode):
+    """반복 오프셋 [(dx,dy,mx,my)] → 각 반복의 최종 이동량. abs=원본 기준, cum=직전 반복 기준(오프셋 누적). 미러는 각 반복에만 적용."""
+    out=[]; cx=cy=0.0
+    for dx,dy,mx,my in offs:
+        if mode=='cum': cx+=dx; cy+=dy; out.append((cx,cy,mx,my))
+        else: out.append((dx,dy,mx,my))
+    return out
+def _choose_rep(blocks,ref):
+    """반복 2회 이상인 블록들을 원본 기준(abs)/누적(cum) 중 하나로 해석 (파일 전체에 같은 방식).
+    실제로 홀을 펼쳐서 ① 패턴 밖 홀(기준홀 등)이 이루는 패널 범위를 벗어나는 홀 수 ② 보드(반복본)끼리 겹치는 면적
+    ③ 전체 범위 면적 — 순으로 작은 쪽을 선택, 동률이면 원본 기준. → (mode, 설명)"""
+    def score(mode):
+        out=0; ovl=0.0; area=0.0
+        for b in blocks:
+            P=b['pat']; boxes=[]
+            if not P: continue
+            e=0.05                                   # 홀이 한 줄로만 있어도(폭/높이 0) 겹침을 잡도록 범위를 조금 넓힘
+            xs=[p[0] for p in P]; ys=[p[1] for p in P]; boxes.append((min(xs)-e,min(ys)-e,max(xs)+e,max(ys)+e))
+            for dx,dy,mx,my in _rep_D(b['offs'],mode):
+                Q=[((-px if mx else px)+dx,(-py if my else py)+dy) for px,py in P]
+                if ref: out+=sum(1 for x,y in Q if not (ref[0]<=x<=ref[2] and ref[1]<=y<=ref[3]))
+                xs=[q[0] for q in Q]; ys=[q[1] for q in Q]; boxes.append((min(xs)-e,min(ys)-e,max(xs)+e,max(ys)+e))
+            for i in range(len(boxes)):
+                for j in range(i+1,len(boxes)):
+                    a,c=boxes[i],boxes[j]; w=min(a[2],c[2])-max(a[0],c[0]); h=min(a[3],c[3])-max(a[1],c[1])
+                    if w>1e-9 and h>1e-9: ovl+=w*h
+            area+=(max(q[2] for q in boxes)-min(q[0] for q in boxes))*(max(q[3] for q in boxes)-min(q[1] for q in boxes))
+        return (out,round(ovl,6),round(area,6))
+    sa,sc=score('abs'),score('cum')
+    mode='abs' if sa<=sc else 'cum'; win,lose=(sa,sc) if mode=='abs' else (sc,sa)
+    if win[0]!=lose[0]: why=f'패널 기준홀 범위를 벗어나는 홀: {REP_MODES[mode]} {win[0]:,}개 / 다른 해석 {lose[0]:,}개'
+    elif win[1]!=lose[1]: why='보드(반복본)끼리 겹치지 않는 쪽'
+    elif win[2]!=lose[2]: why='배치가 더 촘촘한 쪽'
+    else: why='두 해석 결과가 같음'
+    return mode,why
 def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto'):
     """Excellon 파서. (holes, warnings) 반환. 해석이 불확실하면 조용히 넘기지 않고 에러 또는 경고.
     unit_mode: auto(선언 우선, 없으면 추정)/mm/inch — 파일 선언보다 우선.  rep_mode: auto/abs/cum — M02 반복이 2회 이상일 때."""
@@ -72,7 +92,7 @@ def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto'):
         if unit is None:
             unit,why=guess_unit(lines)
             w('uguess',f'{n}: 공구/좌표보다 앞에 단위 선언이 없음 — {why} ({"mm" if unit==1.0 else "inch"}) · 다르면 파일 > 단위 지정해서 다시 열기')
-    rec=None; pat=None; pat_tool=None; block=None; blocks=[]   # 스텝앤리피트 상태 (반복은 끝에서 한꺼번에 전개)
+    rec=None; pat=None; pat_tool=None; block=None; blocks=[]; free=[]   # free: 패턴 밖 홀 (패널 범위 판단용)   # 스텝앤리피트 상태 (반복은 끝에서 한꺼번에 전개)
     def conv(v,n):
         nonlocal fmt,zero,fmt_default,zmax
         if '.' in v: return float(v)
@@ -180,19 +200,21 @@ def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto'):
             if x is None or y is None: raise ValueError(f'{n}: 초기 XY 누락')
             holes.append([x,y,tools[tool],tool])
             if rec is not None: rec.append((x,y))
+            else: free.append((x,y))
         else: raise ValueError(f'{n}: 지원하지 않는 명령 {s}')
     if rec is not None: raise ValueError('패턴(M25)이 M01 없이 끝남')
     # ---- 스텝앤리피트 전개: 반복 2회 이상인 블록은 원본 기준/누적 중 하나로 해석 ----
+    multi=[b for b in blocks if len(b['offs'])>1]
+    if multi:
+        if rep_mode in ('abs','cum'): mmode,why=rep_mode,'메뉴에서 지정'
+        else:
+            ref=None
+            if len(free)>=2:
+                fx=[p[0] for p in free]; fy=[p[1] for p in free]; ref=(min(fx)-1,min(fy)-1,max(fx)+1,max(fy)+1)   # 기준홀 범위 +1mm
+            mmode,why=_choose_rep(multi,ref); why='자동 판별: '+why
+        warn.append(f'패턴 반복 2회 이상 {len(multi)}블록(줄 {", ".join(str(b["line"]) for b in multi[:6])}{" ..." if len(multi)>6 else ""}) → {REP_MODES[mmode]} 오프셋으로 해석 ({why}) · 위치가 다르면 파일 > 스텝앤리피트 해석 바꿔서 다시 열기')
     for b in blocks:
-        k=len(b['offs'])
-        mode='abs' if k==1 else (rep_mode if rep_mode in ('abs','cum') else _choose_rep(b['offs']))
-        b['mode']=mode; cx=cy=0.0; b['D']=[]
-        for dx,dy,mx,my in b['offs']:
-            if mode=='cum': cx+=dx; cy+=dy; b['D'].append((cx,cy,mx,my))
-            else: b['D'].append((dx,dy,mx,my))
-        if k>1:
-            how='메뉴에서 지정' if rep_mode in ('abs','cum') else '자동 판별'
-            warn.append(f'{b["line"]}: 패턴 반복 {k}회 → {REP_MODES[mode]} 오프셋으로 해석 ({how}) · 위치가 다르면 파일 > 스텝앤리피트 해석 바꿔서 다시 열기')
+        b['mode']=(mmode if len(b['offs'])>1 else 'abs'); b['D']=_rep_D(b['offs'],b['mode'])
     if blocks: w('sr','스텝앤리피트 전개됨 (원점 기준 미러 후 오프셋) — CAM의 홀 수·패널 위치와 대조하세요')
     out=[]
     for h in holes:
