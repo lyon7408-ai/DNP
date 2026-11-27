@@ -7,13 +7,51 @@ from PySide6.QtWidgets import *
 from PySide6.QtCore import Qt, QAbstractTableModel, QModelIndex, QItemSelection, QItemSelectionModel, QPointF, QRectF, QPoint, QTimer
 from PySide6.QtGui import QColor, QPen, QBrush, QPainter, QAction, QActionGroup, QPolygonF, QPainterPath, QShortcut, QKeySequence
 
-def parse(path):
-    """Excellon 파서. (holes, warnings) 반환. 해석이 불확실하면 조용히 넘기지 않고 에러."""
+UNIT_MODES={'auto':'자동','mm':'mm (METRIC)','inch':'inch'}
+REP_MODES={'auto':'자동 판별','abs':'원본 기준 (절대)','cum':'누적 (직전 반복 기준)'}
+def _strip(raw): return re.sub(r'\(.*?\)','',raw.strip().upper()).split(';')[0].strip()
+def guess_unit(lines):
+    """단위 선언(METRIC/INCH/M71/M72)이 파일 어디에 있으면 그것, 없으면 공구 직경으로 추정.
+    → (단위 배율, 설명). inch 파일의 공구는 거의 0.3 미만(=7.6mm), mm 파일은 0.3 이상 공구가 거의 항상 있음."""
+    for raw in lines:
+        s=_strip(raw)
+        if s.startswith('METRIC') or s=='M71': return 1.0,'파일 뒤쪽의 METRIC/M71 선언'
+        if s.startswith('INCH') or s=='M72': return 25.4,'파일 뒤쪽의 INCH/M72 선언'
+    cs=[float(m[1]) for raw in lines for m in [re.fullmatch(r'T\d+(?:\s*[A-Z][+-]?[\d.]*)*?C(\d*\.?\d+).*',_strip(raw))] if m]
+    if not cs: return 25.4,'단위·공구 정보 없음 → Excellon 기본값 inch'
+    mx=max(cs)
+    return (25.4,f'단위 선언 없음 → 최대 공구 C{mx:g} < 0.3 이므로 inch로 추정') if mx<0.3 else (1.0,f'단위 선언 없음 → 최대 공구 C{mx:g} ≥ 0.3 이므로 mm로 추정')
+def _choose_rep(offs):
+    """한 패턴의 반복 오프셋 [(dx,dy,mx,my)] 해석: 원본 기준(abs) / 누적(cum).
+    1) 반복 위치가 겹치는(중복 홀이 생기는) 해석은 배제  2) 반복 간격이 더 일정한 해석  3) 동률이면 원본 기준."""
+    def pos(mode):
+        out=[]; cx=cy=0.0
+        for dx,dy,_,_ in offs:
+            if mode=='cum': cx+=dx; cy+=dy; out.append((cx,cy))
+            else: out.append((dx,dy))
+        return out
+    def score(P):
+        key=lambda p:(round(p[0],4),round(p[1],4))
+        allp=[(0.0,0.0)]+P; dup=len(allp)-len({key(p) for p in allp})
+        steps={key((b[0]-a[0],b[1]-a[1])) for a,b in zip(allp,allp[1:])}
+        return (dup,len(steps))
+    return 'abs' if score(pos('abs'))<=score(pos('cum')) else 'cum'
+def parse(path,unit_mode='auto',rep_mode='auto'):
+    """Excellon 파서. (holes, warnings) 반환. 해석이 불확실하면 조용히 넘기지 않고 에러 또는 경고.
+    unit_mode: auto(선언 우선, 없으면 추정)/mm/inch — 파일 선언보다 우선.  rep_mode: auto/abs/cum — M02 반복이 2회 이상일 때."""
+    lines=Path(path).read_text(encoding='utf-8-sig').splitlines()
     tools={}; holes=[]; warn=[]; unit=None; tool=None; x=y=None
     fmt=None; zero=None; warned=set()
     def w(key,msg):
         if key not in warned: warned.add(key); warn.append(msg)
-    rec=None; pat=None; pat_tool=None; repeats=0   # 스텝앤리피트 상태
+    forced={'mm':1.0,'inch':25.4}.get(unit_mode)
+    if forced: unit=forced; w('uforce',f'단위를 {UNIT_MODES[unit_mode]}로 지정해서 읽음 (파일의 단위 선언 무시)')
+    def need_unit(n):
+        nonlocal unit
+        if unit is None:
+            unit,why=guess_unit(lines)
+            w('uguess',f'{n}: 공구/좌표보다 앞에 단위 선언이 없음 — {why} ({"mm" if unit==1.0 else "inch"}) · 다르면 파일 > 단위 지정해서 다시 열기')
+    rec=None; pat=None; pat_tool=None; block=None; blocks=[]   # 스텝앤리피트 상태 (반복은 끝에서 한꺼번에 전개)
     def conv(v,n):
         nonlocal fmt
         if '.' in v: return float(v)
@@ -25,14 +63,14 @@ def parse(path):
         if len(digits)>sum(fmt): raise ValueError(f'{n}: 좌표 길이 오류')
         if zero=='LZ': digits=digits.ljust(sum(fmt),'0')
         return sign*int(digits)/10**fmt[1]
-    for n,raw in enumerate(Path(path).read_text(encoding='utf-8-sig').splitlines(),1):
+    for n,raw in enumerate(lines,1):
         s=raw.strip().upper()
         m=re.search(r'FILE_FORMAT\s*=\s*(\d+):(\d+)',s)
         if m: fmt=tuple(map(int,m.groups()))
         s=re.sub(r'\(.*?\)','',s).split(';')[0].strip()   # (괄호 주석), ; 주석 제거
         if not s: continue
         if s.startswith(('METRIC','INCH')):
-            unit=1.0 if s.startswith('METRIC') else 25.4
+            if not forced: unit=1.0 if s.startswith('METRIC') else 25.4
             for tok in (t.strip() for t in s.split(',')[1:]):
                 if tok in ('LZ','TZ'): zero=tok
                 else:
@@ -41,9 +79,9 @@ def parse(path):
             continue
         # ---- 스텝앤리피트 ----
         if s=='M25':
-            if rec is not None or pat is not None: raise ValueError(f'{n}: 중첩된 패턴(M25)은 지원하지 않음')
+            if rec is not None: raise ValueError(f'{n}: 중첩된 패턴(M25)은 지원하지 않음')
             if tool is None: raise ValueError(f'{n}: 공구 선택 없이 패턴 시작')
-            rec=[]; pat_tool=tool; repeats=0; continue
+            rec=[]; pat_tool=tool; pat=None; block=None; continue          # 이전 패턴은 M08 없이도 종료로 처리
         if s=='M01':
             if rec is None: raise ValueError(f'{n}: M25 없이 M01')
             pat=rec; rec=None; continue
@@ -53,18 +91,15 @@ def parse(path):
             if 'M70' in m[3]: raise ValueError(f'{n}: 축 교환(M70)은 지원하지 않음')
             if m[1] is None and m[2] is None and not m[3]:
                 w('m02bare',f'{n}: M02 단독 — 추가 홀 없이 처리 (CAM350 공구별 홀 수 일치로 확인된 해석)'); continue
-            repeats+=1
-            if repeats>1: raise ValueError(f'{n}: 한 블록에 오프셋 반복이 2회 이상 — 누적 방식 미확인, 로드 중단')
+            need_unit(n)
             dx=conv(m[1],n)*unit if m[1] else 0.0; dy=conv(m[2],n)*unit if m[2] else 0.0
-            mx='M80' in m[3]; my='M90' in m[3]
-            for px,py in pat:
-                nx=(-px if mx else px)+dx; ny=(-py if my else py)+dy      # 원점 기준 미러 후 오프셋
-                holes.append([nx,ny,tools[pat_tool],pat_tool])
-            w('sr','스텝앤리피트 전개됨 (원점 기준 미러 후 오프셋) — 다른 CAM/장비 파일은 홀 수를 대조하세요')
+            if block is None: block={'pat':pat,'tool':pat_tool,'offs':[],'line':n}; blocks.append(block)
+            block['offs'].append((dx,dy,'M80' in m[3],'M90' in m[3]))
+            holes.append(('REP',block,len(block['offs'])-1))                 # 자리 표시 → 끝에서 전개 (가공 순서 유지)
             continue
         if s=='M08':
             if rec is not None: raise ValueError(f'{n}: 패턴 정의 중 M08')
-            pat=None; continue
+            pat=None; block=None; continue
         if re.match(r'(M31|M50|M51|M52|M70|M80|M90|R\d*M02|P\d+)',s):
             raise ValueError(f'{n}: 지원하지 않는 반복 명령({s[:20]}) — 로드 중단')
         if s in ('M48','M95','%','M30','M00','G90','G05','G5','ICI,OFF','M09') or re.fullmatch(r'(FMAT,[12]|VER,\d+)',s): continue
@@ -74,13 +109,15 @@ def parse(path):
         if re.fullmatch(r'G9[34]',s): w(s,f'{n}: {s} 의미 미확인 — 무시함(좌표 영향 여부 확인 필요)'); continue
         if re.match(r'G9[34]\s*[XY]',s): raise ValueError(f'{n}: 영점 설정 {s} 는 지원하지 않음')
         if s in ('G91','ICI,ON','ICI'): raise ValueError(f'{n}: 상대좌표(G91/ICI)는 지원하지 않음')
-        if s in ('M71','M72'): unit=1.0 if s=='M71' else 25.4; continue
+        if s in ('M71','M72'):
+            if not forced: unit=1.0 if s=='M71' else 25.4
+            continue
         # ---- 공구: 정의(T#..C#.., 파라미터 순서 무관) / 선택(T#) / 선택+좌표(T#X#Y#) ----
         m=re.fullmatch(r'T(\d+)((?:\s*[A-Z][+-]?[\d.]*)*)',s)
         if m:
             t=int(m[1]); params=re.findall(r'([A-Z])([+-]?[\d.]*)',m[2]); keys=[k for k,_ in params]
             if 'C' in keys:                                              # 공구 정의 (예: T1F200S65C0.0236)
-                if unit is None: raise ValueError(f'{n}: 단위 미지정')
+                need_unit(n)
                 if any(k in 'XY' for k in keys): raise ValueError(f'{n}: 공구 정의와 좌표가 한 줄에 있음 — 로드 중단')
                 if keys.count('C')>1: raise ValueError(f'{n}: 직경(C)이 두 번 지정됨')
                 cv=dict(params)['C']
@@ -97,7 +134,8 @@ def parse(path):
             s=m[2].replace(' ','')                                     # 공구 선택 + 좌표 (예: T01X1.0Y2.0) → 아래 좌표 처리로
         if re.search(r'G8\d',s): raise ValueError(f'{n}: 슬롯/루트(G85 등)는 지원하지 않음 — 변환하면 형상이 바뀌므로 로드 중단')
         if re.fullmatch(r'(?:X[+-]?(?:\d+\.?\d*|\.\d+))?(?:Y[+-]?(?:\d+\.?\d*|\.\d+))?',s):
-            if unit is None or tool is None: raise ValueError(f'{n}: 단위 또는 공구 누락')
+            if tool is None: raise ValueError(f'{n}: 공구 선택 없이 좌표')
+            need_unit(n)
             for a,v in re.findall(r'([XY])([+-]?[\d.]+)',s):
                 val=conv(v,n)*unit
                 if a=='X': x=val
@@ -107,6 +145,25 @@ def parse(path):
             if rec is not None: rec.append((x,y))
         else: raise ValueError(f'{n}: 지원하지 않는 명령 {s}')
     if rec is not None: raise ValueError('패턴(M25)이 M01 없이 끝남')
+    # ---- 스텝앤리피트 전개: 반복 2회 이상인 블록은 원본 기준/누적 중 하나로 해석 ----
+    for b in blocks:
+        k=len(b['offs'])
+        mode='abs' if k==1 else (rep_mode if rep_mode in ('abs','cum') else _choose_rep(b['offs']))
+        b['mode']=mode; cx=cy=0.0; b['D']=[]
+        for dx,dy,mx,my in b['offs']:
+            if mode=='cum': cx+=dx; cy+=dy; b['D'].append((cx,cy,mx,my))
+            else: b['D'].append((dx,dy,mx,my))
+        if k>1:
+            how='메뉴에서 지정' if rep_mode in ('abs','cum') else '자동 판별'
+            warn.append(f'{b["line"]}: 패턴 반복 {k}회 → {REP_MODES[mode]} 오프셋으로 해석 ({how}) · 위치가 다르면 파일 > 스텝앤리피트 해석 바꿔서 다시 열기')
+    if blocks: w('sr','스텝앤리피트 전개됨 (원점 기준 미러 후 오프셋) — CAM의 홀 수·패널 위치와 대조하세요')
+    out=[]
+    for h in holes:
+        if isinstance(h,tuple):
+            _,b,i=h; dx,dy,mx,my=b['D'][i]; d=tools[b['tool']]
+            out.extend([(-px if mx else px)+dx,(-py if my else py)+dy,d,b['tool']] for px,py in b['pat'])
+        else: out.append(h)
+    holes=out
     if not holes: warn.append('홀이 하나도 없음')
     return holes,warn
 
@@ -206,13 +263,21 @@ class Window(QMainWindow):
                ('보기',[('전체 맞춤',self.fit),('이동 모드',lambda:self.view.setDragMode(QGraphicsView.ScrollHandDrag)),('선택 모드',lambda:self.view.setDragMode(QGraphicsView.RubberBandDrag)),('순서 화살표 표시',self.show_order),('직경별 전체 순서 화살표',self.show_diameter),('화살표 지우기',self.clear_overlay)]),
                ('측정',[('두 홀 거리 측정 (클릭)',self.start_measure),('거리 측정 종료 (ESC)',self.stop_measure),('선택한 두 홀 거리',self.measure_selected),('측정 표시 지우기',self.clear_measure)]),
                ('분석',[('종합 정보',self.show_info),('오류 검사',self.check),('원본 비교',self.compare),('공구별 정렬',self.sort),('앞뒤 5홀 화살표',self.neighbors)])]
-        view_menu=edit_menu=None
+        view_menu=edit_menu=file_menu=None
         for name,actions in menus:
             menu=self.menuBar().addMenu(name)
             if name=='보기': view_menu=menu
             if name=='편집': edit_menu=menu
+            if name=='파일': file_menu=menu
             for label,fn in actions:
                 a=QAction(label,self); a.triggered.connect(lambda checked=False,f=fn:f()); menu.addAction(a)
+        # ---- 읽기 해석 옵션: 단위 / 스텝앤리피트 (바꾸면 현재 파일을 다시 읽음) ----
+        self.unit_mode='auto'; self.rep_mode='auto'; file_menu.addSeparator()
+        for title,attr,modes in (('단위 지정해서 다시 열기',"unit_mode",UNIT_MODES),('스텝앤리피트 해석 바꿔서 다시 열기',"rep_mode",REP_MODES)):
+            sub=file_menu.addMenu(title); g=QActionGroup(self); g.setExclusive(True)
+            for mode,label in modes.items():
+                a=QAction(label,self); a.setCheckable(True); a.setChecked(mode=='auto')
+                a.triggered.connect(lambda checked=False,at=attr,m=mode:self.set_read_mode(at,m)); g.addAction(a); sub.addAction(a)
         edit_menu.addSeparator()
         self.act_draw=QAction('홀 그리기 모드 (클릭으로 홀 추가)',self); self.act_draw.setCheckable(True); self.act_draw.toggled.connect(self.set_draw_mode); edit_menu.addAction(self.act_draw)
         self.act_move=QAction('홀 드래그 이동 모드',self); self.act_move.setCheckable(True); self.act_move.toggled.connect(self.set_move_mode); edit_menu.addAction(self.act_move)
@@ -297,15 +362,22 @@ class Window(QMainWindow):
         if p: self.load_path(p)
     def load_path(self,p):
         try:
-            h,w=parse(p); self.snap(); self.h=h; self.original=[r[:] for r in h]; self.path=Path(p); self.over=[]; self.warnings=w
+            h,w=parse(p,self.unit_mode,self.rep_mode); self.snap(); self.h=h; self.original=[r[:] for r in h]; self.path=Path(p); self.over=[]; self.warnings=w
             self.setWindowTitle(f'{self.TITLE} — {Path(p).name}'); self.refresh(); self.fit(); self.show_info()
         except Exception as e: self.error(e)
+    def set_read_mode(self,attr,mode):
+        setattr(self,attr,mode)
+        label=(UNIT_MODES if attr=='unit_mode' else REP_MODES)[mode]
+        if self.path and self.path.is_file():
+            if self.h!=self.original and QMessageBox.question(self,'다시 열기',f'편집한 내용이 있습니다. "{label}"(으)로 다시 읽으면 편집 내용은 사라집니다(실행 취소로 복구 가능). 계속할까요?')!=QMessageBox.Yes: return
+            self.load_path(str(self.path)); self.statusBar().showMessage(f'{label}(으)로 다시 읽음: {self.path.name}')
+        else: self.statusBar().showMessage(f'다음에 여는 파일부터 적용: {label}')
     def overlay(self):
         p,_=QFileDialog.getOpenFileName(self,'비교 파일')
         if p: self.overlay_path(p)
     def overlay_path(self,p):
         try:
-            h,w=parse(p); self.snap(); k=len(self.over); self.over=self.over+[{'name':Path(p).name,'holes':h,'color':self.LAYER_COLORS[k%len(self.LAYER_COLORS)]}]; self.warnings=self.warnings+[f'[겹쳐보기 {k+1}] '+x for x in w]; self.refresh(); self.fit(); self.show_info()
+            h,w=parse(p,self.unit_mode,self.rep_mode); self.snap(); k=len(self.over); self.over=self.over+[{'name':Path(p).name,'holes':h,'color':self.LAYER_COLORS[k%len(self.LAYER_COLORS)]}]; self.warnings=self.warnings+[f'[겹쳐보기 {k+1}] '+x for x in w]; self.refresh(); self.fit(); self.show_info()
         except Exception as e: self.error(e)
     # ---- 파일 드래그 앤 드롭 ----
     def dragEnterEvent(self,e):
