@@ -1,4 +1,6 @@
 import re, math, csv, copy, sys
+from array import array
+from itertools import chain
 from datetime import datetime
 from pathlib import Path
 from PySide6.QtWidgets import *
@@ -191,7 +193,8 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__(); self.setWindowTitle('PCB DRILL MASTER | 검증용 프로토타입'); self.resize(1250,780)
         self.h=[]; self.original=[]; self.history=[]; self.future=[]; self.path=None; self.over=[]; self.items=[]; self.warnings=[]; self.ov_items=[]; self.auto_mode='off'; self.measuring=False; self.m_a=None; self.m_tmp=[]; self.m_final=[]; self.style_mode='base'; self.show_overlap=False; self.h_tmp=[]; self.card_items=[]; self.arrow_segs=[]; self.arrow_heads=[]; self.draw_added=0; self.tool_count={}; self.tool_dia={}; self.tool_items={}; self.hl_tool=None; self.hot=set(); self.move_mode=False; self.draw_mode=False; self.mv=None; self.draw_cfg={'tool':1,'dia':0.3,'snap':0.0}
-        self.scene=QGraphicsScene(); self.setAcceptDrops(True); self.view=DrillView(self.scene,self); self.view.setAcceptDrops(True); self.view.viewport().setAcceptDrops(True); self.view.viewport().setMouseTracking(True); self.view.setRenderHint(QPainter.Antialiasing)
+        self.sel=[]; self._ovl=None
+        self.scene=QGraphicsScene(self); self.setAcceptDrops(True); self.view=DrillView(self.scene,self); self.view.setAcceptDrops(True); self.view.viewport().setAcceptDrops(True); self.view.viewport().setMouseTracking(True); self.view.setRenderHint(QPainter.Antialiasing)
         self.view.setDragMode(QGraphicsView.RubberBandDrag); self.view.setBackgroundBrush(QColor('#101b2b'))
         self.view.setTransformationAnchor(QGraphicsView.AnchorUnderMouse); self.view.setResizeAnchor(QGraphicsView.AnchorUnderMouse)
         self.model=HoleModel(self); self.table=QTableView(); self.table.setModel(self.model)
@@ -242,9 +245,15 @@ class Window(QMainWindow):
     def error(self,e): QMessageBox.warning(self,'확인',str(e))
     # ---- 실행 취소 / 다시 실행: 홀 목록 + 원본 + 파일 경로를 함께 복원 ----
     # over/warnings는 항상 새 리스트로 교체되므로(제자리 수정 없음) 참조만 저장해도 안전
-    def state(self): return ([r[:] for r in self.h],self.original,self.path,self.over,self.warnings)
+    # 홀 목록은 array('d')로 압축 저장 (리스트 복사 대비 메모리 약 1/3)
+    @staticmethod
+    def pack(h): return array('d',chain.from_iterable(h))
+    @staticmethod
+    def unpack(a):
+        it=iter(a); return [[x,y,d,int(t)] for x,y,d,t in zip(it,it,it,it)]
+    def state(self): return (self.pack(self.h),self.original,self.path,self.over,self.warnings)
     def restore(self,s):
-        self.h,self.original,self.path,self.over,self.warnings=s
+        h,self.original,self.path,self.over,self.warnings=s; self.h=self.unpack(h)
         self.setWindowTitle(f'{self.TITLE} — {self.path.name}' if self.path else self.TITLE)
     def snap(self):
         self.history.append(self.state()); del self.history[:-self.MAX_HISTORY]; self.future.clear()
@@ -264,7 +273,7 @@ class Window(QMainWindow):
         rows=[(f'T{t:02d}',' / '.join(f'{d:.4f}' for d in sorted(e[1])),f'{e[0]:,}') for t,e in sorted(tools.items())]
         errs,warns=self.split_issues(self.issue_items())
         issue_text=(f'오류 {len(errs):,}건 (저장 차단) / 경고 {len(warns):,}건 (확인 후 저장 가능)\n'+'\n'.join((errs+warns)[:100])) if errs or warns else '문제 없음 (중복 좌표 / 비정상 값 / 공구 직경 불일치 검사 통과)\n※ 외곽·장비 적합성은 검사하지 않음'
-        pairs=self.find_overlaps() if len(self.h)<=150000 else None
+        pairs=self.overlaps() if len(self.h)<=150000 else None
         if pairs is not None: issue_text+=f'\n\n[중첩 홀] {len(pairs):,}쌍 (중심 거리 < 반지름 합)'+(''.join(f'\n  #{i+1} ↔ #{j+1}' for i,j in pairs[:20])+('\n  ...' if len(pairs)>20 else '') if pairs else ' — 없음')+'\n※ 보기 > 중첩 홀 빨간색 강조로 도면에서 확인'
         notes='\n'.join(self.warnings) if self.warnings else '파서 경고 없음'
         notes+=f'\n\n[원본 비교]\n원본 {len(self.original):,}홀 / 현재 {n:,}홀\n순서 포함 완전 일치: {"예" if self.original==self.h else "아니오 (편집됨)"}'
@@ -339,23 +348,30 @@ class Window(QMainWindow):
     def clear_layers(self):
         if not self.over: return
         self.snap(); self.over=[]; self.refresh()
+    def overlaps(self):
+        """find_overlaps 결과를 캐시 (데이터가 바뀌면 refresh/add_hole_fast에서 무효화)."""
+        if self._ovl is None: self._ovl=self.find_overlaps()
+        return self._ovl
     def find_overlaps(self):
-        """중심 거리 < 반지름 합인 홀 쌍 [(i,j)]. 격자 해시로 계산."""
+        """중심 거리 < 반지름 합인 홀 쌍 [(i,j)] (i<j, 정렬됨). 격자 해시 + 앞쪽 이웃 칸만 비교(쌍마다 1회)."""
         hs=self.h
         if len(hs)<2: return []
         cell=max(max(h[2] for h in hs),1e-6); grid={}
-        for i,h in enumerate(hs): grid.setdefault((int(h[0]//cell),int(h[1]//cell)),[]).append(i)
-        out=[]; hyp=math.hypot
-        for (cx,cy),idx in grid.items():
-            near=[grid[k] for k in ((cx+a,cy+b) for a in (-1,0,1) for b in (-1,0,1)) if k in grid]
-            for i in idx:
-                xi,yi,di=hs[i][0],hs[i][1],hs[i][2]
-                for other in near:
-                    for j in other:
-                        if j>i:
-                            h=hs[j]
-                            if hyp(xi-h[0],yi-h[1])<(di+h[2])/2-1e-6: out.append((i,j))
-        return out
+        for i,(x,y,d,_) in enumerate(hs): grid.setdefault((int(x//cell),int(y//cell)),[]).append((i,x,y,d*0.5))
+        out=[]; app=out.append
+        def cmp(A,B):
+            for i,xi,yi,ri in A:
+                for j,xj,yj,rj in B:
+                    s=ri+rj-1e-6
+                    if s>0:
+                        dx=xi-xj; dy=yi-yj
+                        if dx*dx+dy*dy<s*s: app((i,j) if i<j else (j,i))
+        for (cx,cy),A in grid.items():
+            for a in range(len(A)-1): cmp(A[a:a+1],A[a+1:])
+            for k in ((cx+1,cy-1),(cx+1,cy),(cx+1,cy+1),(cx,cy+1)):
+                B=grid.get(k)
+                if B: cmp(A,B)
+        out.sort(); return out
     def tool_style(self,t,hot=False):
         if t==self.hl_tool: c=QColor(self.HL_COLOR)
         elif self.over: c=QColor(self.BASE_COLOR)
@@ -376,8 +392,14 @@ class Window(QMainWindow):
     def on_tool_click(self,item):
         t=item.data(Qt.UserRole)
         if t is not None: self.set_tool_highlight(int(t))
+    # ---- 대량 갱신: 항목마다 화면 영역을 계산하지 않도록 잠시 전체 화면 갱신 모드로 (약 10배 빠름) ----
+    def bulk(self):
+        v=self.view
+        if v.viewportUpdateMode()!=QGraphicsView.FullViewportUpdate:
+            v.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
+            QTimer.singleShot(0,lambda: v.setViewportUpdateMode(QGraphicsView.MinimalViewportUpdate))   # 대기 중인 갱신 처리 후 복귀
     def set_tool_highlight(self,t):
-        old=self.hl_tool; self.hl_tool=None if old==t else t
+        old=self.hl_tool; self.hl_tool=None if old==t else t; self.bulk()
         for tt in (old,self.hl_tool):
             if tt is None: continue
             pen,brush=self.tool_style(tt)
@@ -385,51 +407,92 @@ class Window(QMainWindow):
                 if i not in self.hot: it.setPen(pen); it.setBrush(brush)
         if self.hl_tool is None: self.info.clearSelection(); self.statusBar().showMessage('Tool 강조 해제')
         else: self.statusBar().showMessage(f'T{t:02d} Ø{self.tool_dia.get(t,0):.4f} mm 강조: {self.tool_count.get(t,0):,}홀 (다시 클릭하면 해제)')
-    def pad_scene_rect(self):
-        r=self.scene.itemsBoundingRect()
-        if r.isNull(): self.scene.setSceneRect(QRectF(-300,-300,600,600))
-        else: self.scene.setSceneRect(r.adjusted(-r.width(),-r.height(),r.width(),r.height()))   # 화면 이동 여유
+    def data_rect(self):
+        """홀 데이터(기준+겹쳐 보기)의 범위를 씬 좌표로 계산 (itemsBoundingRect보다 빠르고 화살표/라벨 영향 없음)."""
+        hs=[self.h]+[L['holes'] for L in self.over]; x0=y0=math.inf; x1=y1=-math.inf
+        for H in hs:
+            if not H: continue
+            r=max(h[2] for h in H)/2
+            x0=min(x0,min(h[0] for h in H)-r); x1=max(x1,max(h[0] for h in H)+r)
+            y0=min(y0,min(h[1] for h in H)-r); y1=max(y1,max(h[1] for h in H)+r)
+        if x0==math.inf: return QRectF()
+        return QRectF(x0,-y1,x1-x0,y1-y0)   # 씬에서는 Y가 뒤집혀 있음
+    def pad_scene_rect(self,r=None):
+        r=self.data_rect() if r is None else r
+        if r.isNull() or not r.isValid(): self.scene.setSceneRect(QRectF(-300,-300,600,600))
+        else:
+            w=max(r.width(),1.0); h=max(r.height(),1.0)
+            self.scene.setSceneRect(r.adjusted(-w,-h,w,h))   # 화면 이동 여유
+    def new_scene(self):
+        """scene.clear()는 항목을 하나씩 제거해 수만 홀에서 수 초 걸림 → 새 씬으로 교체하고 이전 씬은 나중에 통째로 삭제."""
+        old=self.scene; self.scene=QGraphicsScene(self); self.scene.selectionChanged.connect(self.select_scene)
+        self.view.setScene(self.scene)
+        if old is not None: old.blockSignals(True); old.deleteLater()
     def refresh(self):
-        self.scene.blockSignals(True); sm=self.table.selectionModel(); sm.blockSignals(True); self.view.setUpdatesEnabled(False)
-        self.scene.clear(); self.items=[]; self.ov_items=[]; self.m_tmp=[]; self.m_final=[]; self.m_a=None; self.h_tmp=[]; self.card_items=[]; self.mv=None; self.arrow_heads=[]; self.arrow_segs=[]; self.tool_items={}; counts={}; diam={}; styles={}
+        sm=self.table.selectionModel(); sm.blockSignals(True); self.view.setUpdatesEnabled(False)
+        self._ovl=None; self.sel=[]; self.new_scene(); self.scene.blockSignals(True)
+        self.items=[]; self.ov_items=[]; self.m_tmp=[]; self.m_final=[]; self.m_a=None; self.h_tmp=[]; self.card_items=[]; self.mv=None; self.arrow_heads=[]; self.arrow_segs=[]; self.tool_items={}; counts={}; diam={}; styles={}
         if self.hl_tool is not None and not any(h[3]==self.hl_tool for h in self.h): self.hl_tool=None
         layers=self.over
-        hot=set(i for pr in self.find_overlaps() for i in pr) if self.show_overlap else set(); self.hot=hot
+        hot=set(i for pr in self.overlaps() for i in pr) if self.show_overlap else set(); self.hot=hot
+        add=self.scene.addEllipse; sel_flag=QGraphicsItem.ItemIsSelectable; items=self.items; titems=self.tool_items
         for k,L in enumerate(layers):      # 겹쳐 보기 파일: 파일마다 다른 색, 기준 위에 표시
             pen,brush=self.make_style(QColor(L['color']),layer=True)
             for x,y,d,t in L['holes']:
-                it=self.scene.addEllipse(x-d/2,-y-d/2,d,d,pen,brush); it.setZValue(1+k); it.setAcceptedMouseButtons(Qt.NoButton)
+                it=add(x-d/2,-y-d/2,d,d,pen,brush); it.setZValue(1+k); it.setAcceptedMouseButtons(Qt.NoButton)
         for i,(x,y,d,t) in enumerate(self.h):
             key=(t,i in hot)
             if key not in styles: styles[key]=self.tool_style(t,hot=key[1])
             pen,brush=styles[key]
-            item=self.scene.addEllipse(x-d/2,-y-d/2,d,d,pen,brush); item.setFlag(QGraphicsItem.ItemIsSelectable); item.setData(0,i)
-            self.items.append(item); self.tool_items.setdefault(t,[]).append((i,item)); counts[t]=counts.get(t,0)+1; diam[t]=d
+            item=add(x-d/2,-y-d/2,d,d,pen,brush); item.setFlag(sel_flag); item.setData(0,i)
+            items.append(item)
+            lst=titems.get(t)
+            if lst is None: lst=titems[t]=[]; counts[t]=0
+            lst.append((i,item)); counts[t]+=1; diam[t]=d
         self.tool_count=counts; self.tool_dia=diam; self.model.reload(); self.fill_legend(); self.pad_scene_rect()
         self.view.setUpdatesEnabled(True); sm.blockSignals(False); self.scene.blockSignals(False)
         mode={'base':'기본','raised':'양각','sunken':'음각'}[self.style_mode]
         self.statusBar().showMessage(f'전체 {len(self.h):,} 홀 | 공구 {len(counts)}개 | 표시: {mode}'+(f' | 중첩 홀 {len(hot):,}개 강조' if self.show_overlap else '')+' | 검증용')
     def fit(self):
-        r=self.scene.itemsBoundingRect()
-        if r.isNull(): return
+        r=self.data_rect()
+        if r.isNull() or not r.isValid():
+            if not self.h and not self.over: return
+            r=QRectF(r.x(),r.y(),max(r.width(),0.0),max(r.height(),0.0))
         if r.width()<5 and r.height()<5: r=r.adjusted(-5,-5,5,5)
         self.view.fitInView(r,Qt.KeepAspectRatio)
-    def rows(self): return sorted({i.row() for i in self.table.selectionModel().selectedRows()})
+    # ---- 선택: self.sel(정렬된 행 번호)이 기준. 표 선택은 연속 구간으로 묶어 한 번에 반영 ----
+    def rows(self): return list(self.sel)
+    @staticmethod
+    def runs(ids):
+        """정렬된 번호 → 연속 구간 [(시작,끝)]."""
+        out=[]
+        for i in ids:
+            if out and i==out[-1][1]+1: out[-1][1]=i
+            else: out.append([i,i])
+        return out
+    def sync_table(self):
+        sm=self.table.selectionModel(); sm.blockSignals(True); sel=QItemSelection()
+        for a,b in self.runs(self.sel): sel.select(self.model.index(a,0),self.model.index(b,4))
+        sm.select(sel,QItemSelectionModel.ClearAndSelect|QItemSelectionModel.Rows); sm.blockSignals(False)
+        self.table.viewport().update()
+    def select_indices(self,idx):
+        """코드에서 홀을 선택: 도면·표·self.sel을 한 번에 맞춤 (항목마다 신호가 발생하지 않게)."""
+        n=len(self.items); idx=sorted({i for i in idx if 0<=i<n})
+        self.bulk(); self.scene.blockSignals(True); self.scene.clearSelection()
+        for i in idx: self.items[i].setSelected(True)
+        self.scene.blockSignals(False); self.sel=idx; self.sync_table(); self.update_auto()
     def select_table(self,*a):
-        r=self.rows(); self.scene.blockSignals(True); self.scene.clearSelection()
-        for i in r:
-            if i<len(self.items): self.items[i].setSelected(True)
+        sm=self.table.selectionModel(); n=len(self.items)
+        r=sorted({i for rg in sm.selection() for i in range(rg.top(),rg.bottom()+1) if i<n})
+        self.sel=r; self.bulk(); self.scene.blockSignals(True); self.scene.clearSelection()
+        for i in r: self.items[i].setSelected(True)
         self.scene.blockSignals(False)
-        if len(r)==1 and r[0]<len(self.items): self.view.centerOn(self.items[r[0]])
+        if len(r)==1: self.view.centerOn(self.items[r[0]])
         self.update_auto()
     def select_scene(self):
-        ids=sorted(it.data(0) for it in self.scene.selectedItems() if it.data(0) is not None)
-        sm=self.table.selectionModel(); sm.blockSignals(True)
-        sel=QItemSelection()
-        for i in ids: sel.select(self.model.index(i,0),self.model.index(i,4))
-        sm.select(sel,QItemSelectionModel.ClearAndSelect|QItemSelectionModel.Rows)
-        sm.blockSignals(False)
-        if ids: self.table.scrollTo(self.model.index(ids[0],0))
+        self.sel=sorted(it.data(0) for it in self.scene.selectedItems() if it.data(0) is not None)
+        self.sync_table()
+        if self.sel and self.table.isVisible(): self.table.scrollTo(self.model.index(self.sel[0],0))
         self.update_auto()
     def ask(self,default):
         s,ok=QInputDialog.getText(self,'홀 정보','X, Y, 직경(mm), Tool',text=','.join(map(str,default)))
@@ -710,7 +773,11 @@ class Window(QMainWindow):
         self.snap(); self.h.append([x,y,d,t]); i=len(self.h)-1; pen,brush=self.tool_style(t)
         item=self.scene.addEllipse(x-d/2,-y-d/2,d,d,pen,brush); item.setFlag(QGraphicsItem.ItemIsSelectable); item.setData(0,i)
         self.items.append(item); self.tool_items.setdefault(t,[]).append((i,item)); self.tool_count[t]=self.tool_count.get(t,0)+1; self.tool_dia[t]=d
-        self.model.reload(); self.fill_legend(); self.pad_scene_rect()
+        self._ovl=None
+        self.model.beginInsertRows(QModelIndex(),i,i); self.model.endInsertRows()   # 표 전체를 다시 읽지 않음 (선택 유지)
+        self.fill_legend()
+        sr=self.scene.sceneRect(); hr=QRectF(x-d/2,-y-d/2,d,d)
+        if not sr.contains(hr): self.pad_scene_rect(self.data_rect())                # 범위를 벗어날 때만 다시 계산
     def draw_click(self,e):
         x,y=self.draw_point(e); c=self.draw_cfg
         if not self.apply_draw_settings(c['tool'],c['dia'],c['snap']): return
@@ -722,27 +789,34 @@ class Window(QMainWindow):
         pt=self.view.mapToScene(e.position().toPoint()); b=self.pick_hole(pt)
         if b is None: return False
         sel=self.rows()
-        if b not in sel: self.scene.clearSelection(); self.items[b].setSelected(True); sel=self.rows() or [b]
+        if b not in sel: self.select_indices([b]); sel=[b]
         if len(sel)>self.MOVE_MAX: self.error(f'한 번에 {self.MOVE_MAX:,}홀까지만 이동할 수 있습니다'); return True
         self.clear_card(); self.clear_hover(); self.mv={'idx':sel,'p0':pt,'d':(0.0,0.0)}; return True
     def move_drag(self,e):
         mv=self.mv; pt=self.view.mapToScene(e.position().toPoint()); dx=pt.x()-mv['p0'].x(); dys=pt.y()-mv['p0'].y(); mv['d']=(dx,dys)
+        self.bulk()
         for i in mv['idx']: self.items[i].setPos(dx,dys)
         self._rm(self.h_tmp); self.text_near(f'{len(mv["idx"]):,}홀 이동\nΔX {dx:.4f}  ΔY {-dys:.4f} mm\n(놓으면 확정, ESC 취소)',e.position(),self.h_tmp)
     def move_end(self,e):
         mv=self.mv
         if mv is None: return
         self.move_drag(e); dx,dys=mv['d']; self.mv=None; self.clear_hover()
+        self.bulk()
         if math.hypot(dx,dys)<1e-9:
             for i in mv['idx']: self.items[i].setPos(0,0)
             return
         self.snap()
         for i in mv['idx']: self.h[i][0]=round(self.h[i][0]+dx,9); self.h[i][1]=round(self.h[i][1]-dys,9)
-        self.refresh()
-        for i in mv['idx']: self.items[i].setSelected(True)
+        if self.show_overlap: self.refresh(); self.select_indices(mv['idx'])           # 중첩 강조 색을 다시 계산해야 함
+        else:                                                                           # 전체를 다시 그리지 않고 이동한 홀만 갱신
+            for i in mv['idx']:
+                x,y,d,t=self.h[i]; it=self.items[i]; it.setPos(0,0); it.setRect(x-d/2,-y-d/2,d,d)
+            self._ovl=None; lo,hi=min(mv['idx']),max(mv['idx'])
+            self.model.dataChanged.emit(self.model.index(lo,1),self.model.index(hi,2)); self.pad_scene_rect()
         self.statusBar().showMessage(f'{len(mv["idx"]):,}홀 이동 완료: ΔX {dx:.4f}  ΔY {-dys:.4f} mm | 실행 취소 가능')
     def cancel_move(self):
         if self.mv:
+            self.bulk()
             for i in self.mv['idx']: self.items[i].setPos(0,0)
             self.mv=None; self.clear_hover(); self.statusBar().showMessage('이동 취소')
     # ---- 거리 측정: 도면에서 홀 두 개 클릭, 값은 커서 옆에 표시 ----
