@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from PySide6.QtWidgets import *
 from PySide6.QtCore import Qt, QAbstractTableModel, QModelIndex, QItemSelection, QItemSelectionModel, QPointF, QRectF, QPoint, QTimer
-from PySide6.QtGui import QCursor, QColor, QPen, QBrush, QPainter, QAction, QActionGroup, QPolygonF, QPainterPath, QShortcut, QKeySequence
+from PySide6.QtGui import QPainterPathStroker, QCursor, QColor, QPen, QBrush, QPainter, QAction, QActionGroup, QPolygonF, QPainterPath, QShortcut, QKeySequence
 
 UNIT_MODES={'auto':'자동','mm':'mm (METRIC)','inch':'inch'}
 ZERO_MODES={'auto':'자동 판별','TZ':'TZ (앞자리 0 생략)','LZ':'LZ (뒷자리 0 생략)'}
@@ -59,7 +59,7 @@ def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto'):
     """Excellon 파서. (holes, warnings) 반환. 해석이 불확실하면 조용히 넘기지 않고 에러 또는 경고.
     unit_mode: auto(선언 우선, 없으면 추정)/mm/inch — 파일 선언보다 우선.  rep_mode: auto/abs/cum — M02 반복이 2회 이상일 때."""
     lines=Path(path).read_text(encoding='utf-8-sig').splitlines()
-    tools={}; holes=[]; warn=[]; unit=None; tool=None; x=y=None
+    tools={}; holes=[]; slots=[]; warn=[]; unit=None; tool=None; x=y=None
     fmt=None; zero=None; warned=set()
     def w(key,msg):
         if key not in warned: warned.add(key); warn.append(msg)
@@ -157,7 +157,19 @@ def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto'):
             if tool is not None and tool not in tools: raise ValueError(f'{n}: 정의되지 않은 공구 T{t}')
             if not params: continue
             s=m[2].replace(' ','')                                     # 공구 선택 + 좌표 (예: T01X1.0Y2.0) → 아래 좌표 처리로
-        if re.search(r'G8\d',s): raise ValueError(f'{n}: 슬롯/루트(G85 등)는 지원하지 않음 — 변환하면 형상이 바뀌므로 로드 중단')
+        # ---- G85 슬롯: [X#][Y#]G85[X#][Y#] = 시작점에서 끝점까지 공구 직경 폭의 장공 (홀로 쪼개지 않고 슬롯으로 보관) ----
+        m=re.fullmatch(r'(?:X([+-]?[\d.]+))?(?:Y([+-]?[\d.]+))?G85(?:X([+-]?[\d.]+))?(?:Y([+-]?[\d.]+))?',s)
+        if m:
+            if tool is None: raise ValueError(f'{n}: 공구 선택 없이 슬롯(G85)')
+            if rec is not None: raise ValueError(f'{n}: 패턴(M25) 안의 슬롯은 지원하지 않음')
+            need_unit(n)
+            x1=conv(m[1],n)*unit if m[1] else x; y1=conv(m[2],n)*unit if m[2] else y
+            if x1 is None or y1 is None: raise ValueError(f'{n}: 슬롯 시작점 XY 누락')
+            x2=conv(m[3],n)*unit if m[3] else x1; y2=conv(m[4],n)*unit if m[4] else y1
+            slots.append([x1,y1,x2,y2,tools[tool],tool]); x,y=x2,y2          # 다음 좌표의 생략된 축은 슬롯 끝점 기준
+            w('slot','슬롯(G85)은 홀과 별도로 표시·저장됨 (이동/드래그/삭제 등 홀 편집 대상 아님, 전체 미러에는 포함)')
+            continue
+        if re.search(r'G8\d',s): raise ValueError(f'{n}: G85 외 슬롯/루트 명령({s[:20]})은 지원하지 않음 — 로드 중단')
         if re.fullmatch(r'(?:X[+-]?(?:\d+\.?\d*|\.\d+))?(?:Y[+-]?(?:\d+\.?\d*|\.\d+))?',s):
             if tool is None: raise ValueError(f'{n}: 공구 선택 없이 좌표')
             need_unit(n)
@@ -189,8 +201,9 @@ def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto'):
             out.extend([(-px if mx else px)+dx,(-py if my else py)+dy,d,b['tool']] for px,py in b['pat'])
         else: out.append(h)
     holes=out
-    if not holes: warn.append('홀이 하나도 없음')
-    return holes,warn
+    if slots: warn.append(f'슬롯(G85) {len(slots):,}개 읽음')
+    if not holes and not slots: warn.append('홀이 하나도 없음')
+    return holes,warn,slots
 
 def arrow_points(dx,dy,size=5.0):
     """방향 (dx,dy)를 가리키는 화살표 머리 삼각형 (화면 픽셀 단위, 중심 기준)."""
@@ -275,7 +288,7 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__(); self.setWindowTitle('PCB DRILL MASTER | 검증용 프로토타입'); self.resize(1250,780)
         self.h=[]; self.original=[]; self.history=[]; self.future=[]; self.path=None; self.over=[]; self.items=[]; self.warnings=[]; self.ov_items=[]; self.auto_mode='off'; self.measuring=False; self.m_a=None; self.m_tmp=[]; self.m_final=[]; self.style_mode='base'; self.show_overlap=False; self.h_tmp=[]; self.card_items=[]; self.arrow_segs=[]; self.arrow_heads=[]; self.draw_added=0; self.tool_count={}; self.tool_dia={}; self.tool_items={}; self.hl_tool=None; self.hot=set(); self.move_mode=False; self.draw_mode=False; self.mv=None; self.draw_cfg={'tool':1,'dia':0.3,'snap':0.0}
-        self.sel=[]; self._ovl=None
+        self.sel=[]; self._ovl=None; self.slots=[]; self.slot_count={}   # slots: [x1,y1,x2,y2,직경,tool] (G85)
         self.scene=QGraphicsScene(self); self.setAcceptDrops(True); self.view=DrillView(self.scene,self); self.view.setAcceptDrops(True); self.view.viewport().setAcceptDrops(True); self.view.viewport().setMouseTracking(True); self.view.setRenderHint(QPainter.Antialiasing)
         self.view.setDragMode(QGraphicsView.RubberBandDrag); self.view.setBackgroundBrush(QColor('#101b2b'))
         self.view.setTransformationAnchor(QGraphicsView.AnchorUnderMouse); self.view.setResizeAnchor(QGraphicsView.AnchorUnderMouse)
@@ -358,9 +371,9 @@ class Window(QMainWindow):
     @staticmethod
     def unpack(a):
         it=iter(a); return [[x,y,d,int(t)] for x,y,d,t in zip(it,it,it,it)]
-    def state(self): return (self.pack(self.h),self.original,self.path,self.over,self.warnings)
+    def state(self): return (self.pack(self.h),self.original,self.path,self.over,self.warnings,[r[:] for r in self.slots])
     def restore(self,s):
-        h,self.original,self.path,self.over,self.warnings=s; self.h=self.unpack(h)
+        h,self.original,self.path,self.over,self.warnings,sl=s; self.h=self.unpack(h); self.slots=[r[:] for r in sl]
         self.setWindowTitle(f'{self.TITLE} — {self.path.name}' if self.path else self.TITLE)
     def snap(self):
         self.history.append(self.state()); del self.history[:-self.MAX_HISTORY]; self.future.clear()
@@ -376,8 +389,11 @@ class Window(QMainWindow):
             xs=[h[0] for h in self.h]; ys=[h[1] for h in self.h]; x0,x1,y0,y1=min(xs),max(xs),min(ys),max(ys)
             rng=f'X: {x0:.3f} ~ {x1:.3f} mm (폭 {x1-x0:.3f})\nY: {y0:.3f} ~ {y1:.3f} mm (높이 {y1-y0:.3f})\n※ 홀이 분포한 범위이며 기판 외곽선이 아님'
         else: rng='데이터 없음'
-        summary=f'파일: {self.path.name if self.path else "(없음)"}\n총 홀 수: {n:,}\n공구 종류: {len(tools)}개\n'+rng
-        rows=[(f'T{t:02d}',' / '.join(f'{d:.4f}' for d in sorted(e[1])),f'{e[0]:,}') for t,e in sorted(tools.items())]
+        sc={}
+        for *_,d,t in self.slots:
+            e=tools.setdefault(t,[0,set()]); e[1].add(round(d,4)); sc[t]=sc.get(t,0)+1
+        summary=f'파일: {self.path.name if self.path else "(없음)"}\n총 홀 수: {n:,}'+(f'  + 슬롯(G85) {len(self.slots):,}개' if self.slots else '')+f'\n공구 종류: {len(tools)}개\n'+rng
+        rows=[(f'T{t:02d}',' / '.join(f'{d:.4f}' for d in sorted(e[1])),f'{e[0]:,}'+(f'  (+슬롯 {sc[t]:,})' if t in sc else '')) for t,e in sorted(tools.items())]
         errs,warns=self.split_issues(self.issue_items())
         issue_text=(f'오류 {len(errs):,}건 (저장 차단) / 경고 {len(warns):,}건 (확인 후 저장 가능)\n'+'\n'.join((errs+warns)[:100])) if errs or warns else '문제 없음 (중복 좌표 / 비정상 값 / 공구 직경 불일치 검사 통과)\n※ 외곽·장비 적합성은 검사하지 않음'
         pairs=self.overlaps() if len(self.h)<=150000 else None
@@ -404,7 +420,7 @@ class Window(QMainWindow):
         if p: self.load_path(p)
     def load_path(self,p):
         try:
-            h,w=parse(p,self.unit_mode,self.rep_mode,self.zero_mode); self.snap(); self.h=h; self.original=[r[:] for r in h]; self.path=Path(p); self.over=[]; self.warnings=w
+            h,w,sl=parse(p,self.unit_mode,self.rep_mode,self.zero_mode); self.snap(); self.h=h; self.slots=sl; self.original=[r[:] for r in h]; self.path=Path(p); self.over=[]; self.warnings=w
             self.setWindowTitle(f'{self.TITLE} — {Path(p).name}'); self.refresh(); self.fit(); self.show_info()
         except Exception as e: self.error(e)
     def set_read_mode(self,attr,mode):
@@ -419,7 +435,7 @@ class Window(QMainWindow):
         if p: self.overlay_path(p)
     def overlay_path(self,p):
         try:
-            h,w=parse(p,self.unit_mode,self.rep_mode,self.zero_mode); self.snap(); k=len(self.over); self.over=self.over+[{'name':Path(p).name,'holes':h,'color':self.LAYER_COLORS[k%len(self.LAYER_COLORS)]}]; self.warnings=self.warnings+[f'[겹쳐보기 {k+1}] '+x for x in w]; self.refresh(); self.fit(); self.show_info()
+            h,w,sl=parse(p,self.unit_mode,self.rep_mode,self.zero_mode); self.snap(); k=len(self.over); self.over=self.over+[{'name':Path(p).name,'holes':h,'slots':sl,'color':self.LAYER_COLORS[k%len(self.LAYER_COLORS)]}]; self.warnings=self.warnings+[f'[겹쳐보기 {k+1}] '+x for x in w]; self.refresh(); self.fit(); self.show_info()
         except Exception as e: self.error(e)
     # ---- 파일 드래그 앤 드롭 ----
     def dragEnterEvent(self,e):
@@ -439,7 +455,7 @@ class Window(QMainWindow):
         elif shift: self.overlay_path(str(pp))
         else: self.load_path(str(pp))
         if len(paths)>1: self.statusBar().showMessage(f'파일 {len(paths)}개 중 첫 번째({pp.name})만 열었습니다')
-    def new(self): self.snap(); self.h=[]; self.original=[]; self.path=None; self.over=[]; self.warnings=[]; self.setWindowTitle(self.TITLE); self.refresh()
+    def new(self): self.snap(); self.h=[]; self.slots=[]; self.original=[]; self.path=None; self.over=[]; self.warnings=[]; self.setWindowTitle(self.TITLE); self.refresh()
     def import_csv(self):
         p,_=QFileDialog.getOpenFileName(self,'CSV','','CSV (*.csv)')
         if p: self.import_csv_path(p)
@@ -499,8 +515,9 @@ class Window(QMainWindow):
             for k,L in enumerate(layers):
                 it=QListWidgetItem(f'● 겹침{k+1}: {L["name"]} ({len(L["holes"]):,}홀)'); it.setForeground(QBrush(QColor(L['color']))); self.info.addItem(it)
             self.info.addItem('※ 채움=기준, 링=겹침 파일 (기본 표시)'); self.info.addItem('── 공구별 ──')
-        for t,n in sorted(self.tool_count.items()):
-            it=QListWidgetItem(f'T{t:02d}  Ø{self.tool_dia.get(t,0):.4f} : {n:,} 홀'); it.setData(Qt.UserRole,t); self.info.addItem(it)
+        for t in sorted(set(self.tool_count)|set(self.slot_count)):
+            n=self.tool_count.get(t,0); k=self.slot_count.get(t,0)
+            it=QListWidgetItem(f'T{t:02d}  Ø{self.tool_dia.get(t,0):.4f} : {n:,} 홀'+(f' + 슬롯 {k:,}' if k else '')); it.setData(Qt.UserRole,t); self.info.addItem(it)
             if t==self.hl_tool: self.info.setCurrentItem(it)
         if self.tool_count: self.info.addItem('※ Tool 클릭 → 해당 직경 흰색 강조 (다시 클릭하면 해제)')
     def on_tool_click(self,item):
@@ -529,8 +546,17 @@ class Window(QMainWindow):
             r=max(h[2] for h in H)/2
             x0=min(x0,min(h[0] for h in H)-r); x1=max(x1,max(h[0] for h in H)+r)
             y0=min(y0,min(h[1] for h in H)-r); y1=max(y1,max(h[1] for h in H)+r)
+        for S in [self.slots]+[L.get('slots',[]) for L in self.over]:
+            for a,b,c,e,d,_ in S:
+                r=d/2; x0=min(x0,a-r,c-r); x1=max(x1,a+r,c+r); y0=min(y0,b-r,e-r); y1=max(y1,b+r,e+r)
         if x0==math.inf: return QRectF()
         return QRectF(x0,-y1,x1-x0,y1-y0)   # 씬에서는 Y가 뒤집혀 있음
+    @staticmethod
+    def slot_path(x1,y1,x2,y2,d):
+        """슬롯(장공) 외곽: 시작→끝 선분을 직경 폭·둥근 끝으로 두껍게 만든 모양 (씬 좌표, Y 반전)."""
+        c=QPainterPath(QPointF(x1,-y1)); c.lineTo(x2,-y2)
+        if abs(x1-x2)<1e-12 and abs(y1-y2)<1e-12: c=QPainterPath(); c.addEllipse(QPointF(x1,-y1),d/2,d/2); return c
+        st=QPainterPathStroker(); st.setWidth(d); st.setCapStyle(Qt.RoundCap); return st.createStroke(c).simplified()
     def pad_scene_rect(self,r=None):
         r=self.data_rect() if r is None else r
         if r.isNull() or not r.isValid(): self.scene.setSceneRect(QRectF(-300,-300,600,600))
@@ -554,6 +580,12 @@ class Window(QMainWindow):
             pen,brush=self.make_style(QColor(L['color']),layer=True)
             for x,y,d,t in L['holes']:
                 it=add(x-d/2,-y-d/2,d,d,pen,brush); it.setZValue(1+k); it.setAcceptedMouseButtons(Qt.NoButton)
+            for a,b,c,e,d,t in L.get('slots',[]):
+                it=self.scene.addPath(self.slot_path(a,b,c,e,d),pen,brush); it.setZValue(1+k); it.setAcceptedMouseButtons(Qt.NoButton)
+        scount={}
+        for a,b,c,e,d,t in self.slots:     # 슬롯: 선택/편집 대상이 아니므로 data(0) 없음, Tool 강조에는 포함(번호 -1)
+            pen,brush=self.tool_style(t); it=self.scene.addPath(self.slot_path(a,b,c,e,d),pen,brush); it.setAcceptedMouseButtons(Qt.NoButton)
+            titems.setdefault(t,[]).append((-1,it)); scount[t]=scount.get(t,0)+1; diam.setdefault(t,d)
         for i,(x,y,d,t) in enumerate(self.h):
             key=(t,i in hot)
             if key not in styles: styles[key]=self.tool_style(t,hot=key[1])
@@ -563,10 +595,10 @@ class Window(QMainWindow):
             lst=titems.get(t)
             if lst is None: lst=titems[t]=[]; counts[t]=0
             lst.append((i,item)); counts[t]+=1; diam[t]=d
-        self.tool_count=counts; self.tool_dia=diam; self.model.reload(); self.fill_legend(); self.pad_scene_rect()
+        self.tool_count=counts; self.tool_dia=diam; self.slot_count=scount; self.model.reload(); self.fill_legend(); self.pad_scene_rect()
         self.view.setUpdatesEnabled(True); sm.blockSignals(False); self.scene.blockSignals(False)
         mode={'base':'기본','raised':'양각','sunken':'음각'}[self.style_mode]
-        self.statusBar().showMessage(f'전체 {len(self.h):,} 홀 | 공구 {len(counts)}개 | 표시: {mode}'+(f' | 중첩 홀 {len(hot):,}개 강조' if self.show_overlap else '')+' | 검증용')
+        self.statusBar().showMessage(f'전체 {len(self.h):,} 홀'+(f' + 슬롯 {len(self.slots):,}' if self.slots else '')+f' | 공구 {len(set(counts)|set(scount))}개 | 표시: {mode}'+(f' | 중첩 홀 {len(hot):,}개 강조' if self.show_overlap else '')+' | 검증용')
     def fit(self):
         r=self.data_rect()
         if r.isNull() or not r.isValid():
@@ -798,6 +830,7 @@ class Window(QMainWindow):
     # ---- 미러 ----
     def apply_mirror(self,axis,base,mode,cx=0.0,cy=0.0,idx=None):
         """axis: x(X값 반전)/y(Y값 반전)/xy(점 대칭), base: center/origin/custom, mode: copy(거울상 추가)/move(대체)."""
+        whole=not idx                        # 선택 없이 전체 미러 → 슬롯도 함께 미러
         idx=list(idx) if idx else list(range(len(self.h)))
         if not idx: return 0,cx,cy
         if base=='center':
@@ -812,6 +845,10 @@ class Window(QMainWindow):
         if mode=='move':
             for i in idx: self.h[i][0],self.h[i][1]=mp(self.h[i])
         else: self.h.extend([[*mp(self.h[i]),self.h[i][2],self.h[i][3]] for i in idx])
+        if whole and self.slots:
+            ms=[[*mp(r[0:2]),*mp(r[2:4]),r[4],r[5]] for r in self.slots]
+            if mode=='move': self.slots=ms
+            else: self.slots=self.slots+ms
         self.refresh(); self.fit()
         return len(idx),cx,cy
     def mirror_dialog(self):
@@ -823,7 +860,7 @@ class Window(QMainWindow):
         for sp in (cx,cy): sp.setRange(-1000000,1000000); sp.setDecimals(6)
         mode=QComboBox(); mode.addItems(['복사 (원본 유지 + 거울상 추가)','이동 (원본을 거울상으로 대체)'])
         bb=QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel); bb.accepted.connect(d.accept); bb.rejected.connect(d.reject)
-        form.addRow(QLabel(f'대상: 선택한 {len(r):,}홀' if r else f'대상: 전체 {len(self.h):,}홀'))
+        form.addRow(QLabel(f'대상: 선택한 {len(r):,}홀 (슬롯 제외)' if r else f'대상: 전체 {len(self.h):,}홀'+(f' + 슬롯 {len(self.slots):,}' if self.slots else '')))
         form.addRow('축',axis); form.addRow('기준',base); form.addRow('기준 X (직접 입력)',cx); form.addRow('기준 Y (직접 입력)',cy); form.addRow('방식',mode); form.addRow(bb)
         if not d.exec(): return
         n,ux,uy=self.apply_mirror(('x','y','xy')[axis.currentIndex()],('center','origin','custom')[base.currentIndex()],('copy','move')[mode.currentIndex()],cx.value(),cy.value(),r)
@@ -1018,6 +1055,10 @@ class Window(QMainWindow):
             seen.add(k)
             if t in tools and abs(tools[t]-d)>self.DIA_TOL: out.append(('err',f'{i}: 동일 공구 직경 불일치'))
             else: tools.setdefault(t,d)
+        for k,(a,b,c,e,d,t) in enumerate(self.slots,1):
+            if not all(math.isfinite(v) for v in (a,b,c,e,d)) or d<=0 or t<=0: out.append(('err',f'슬롯 {k}: 비정상 값')); continue
+            if t in tools and abs(tools[t]-d)>self.DIA_TOL: out.append(('err',f'슬롯 {k}: 같은 공구의 홀과 직경 불일치 (T{t:02d})'))
+            else: tools.setdefault(t,d)
         return out
     def issues(self): return [m for _,m in self.issue_items()]
     @staticmethod
@@ -1037,7 +1078,7 @@ class Window(QMainWindow):
         stem=(self.path.stem+'_edit') if self.path else 'drill_new'; folder=self.path.parent if self.path else Path.home()
         return str(folder/f'{stem}_{datetime.now():%Y%m%d_%H%M%S}{ext}')
     def check_before_save(self):
-        if not self.h: self.error('저장할 홀이 없습니다'); return False
+        if not self.h and not self.slots: self.error('저장할 홀이 없습니다'); return False
         errs,warns=self.split_issues(self.issue_items())
         if errs: self.error(f'오류 {len(errs):,}건을 먼저 수정하세요 (분석 > 오류 검사)\n'+'\n'.join(errs[:5])); return False
         if warns:
@@ -1050,12 +1091,16 @@ class Window(QMainWindow):
         if not p: return
         if not Path(p).suffix: p+='.drl'
         if Path(p).exists(): return self.error('기존 파일 덮어쓰기 금지: 새 이름을 사용하세요')
-        tools={h[3]:h[2] for h in self.h}; lines=['M48','METRIC']+[f'T{t:02d}C{d:.9f}' for t,d in sorted(tools.items())]+['%','G90']; prev=None
+        tools={r[5]:r[4] for r in self.slots}; tools.update({h[3]:h[2] for h in self.h})
+        lines=['M48','METRIC']+[f'T{t:02d}C{d:.9f}' for t,d in sorted(tools.items())]+['%','G90']; prev=None
         for x,y,d,t in self.h:
             if t!=prev: lines.append(f'T{t:02d}'); prev=t
             lines.append(f'X{x:.9f}Y{y:.9f}')
+        for a,b,c,e,d,t in self.slots:          # 슬롯은 홀 뒤에 G85로 기록
+            if t!=prev: lines.append(f'T{t:02d}'); prev=t
+            lines.append(f'X{a:.9f}Y{b:.9f}G85X{c:.9f}Y{e:.9f}')
         Path(p).write_text('\n'.join(lines+['M30'])+'\n',encoding='ascii')
-        self.statusBar().showMessage(f'저장 완료: {p} ({len(self.h):,}홀, 공구 {len(tools)}개)')
+        self.statusBar().showMessage(f'저장 완료: {p} ({len(self.h):,}홀'+(f' + 슬롯 {len(self.slots):,}' if self.slots else '')+f', 공구 {len(tools)}개)')
     def save_csv(self):
         if not self.check_before_save(): return
         p,_=QFileDialog.getSaveFileName(self,'CSV로 저장',self.default_save_name('.csv'),'CSV (*.csv)')
@@ -1065,6 +1110,6 @@ class Window(QMainWindow):
         with open(p,'w',encoding='utf-8',newline='') as f:
             wr=csv.writer(f); wr.writerow(['x','y','diameter','tool'])
             for x,y,d,t in self.h: wr.writerow([f'{x:.9f}',f'{y:.9f}',f'{d:.9f}',t])
-        self.statusBar().showMessage(f'CSV 저장 완료: {p} ({len(self.h):,}홀)')
+        self.statusBar().showMessage(f'CSV 저장 완료: {p} ({len(self.h):,}홀)'+(f' — 슬롯 {len(self.slots):,}개는 CSV 형식에 담을 수 없어 제외 (드릴 데이터 저장에는 포함)' if self.slots else ''))
 if __name__=='__main__':
     app=QApplication(sys.argv); w=Window(); w.show(); sys.exit(app.exec())
