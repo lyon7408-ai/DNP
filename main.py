@@ -884,12 +884,11 @@ class Window(QMainWindow):
         base=QComboBox(); base.addItems(['대상 범위의 중심','원점 (0, 0)','직접 입력'])
         cx=QDoubleSpinBox(); cy=QDoubleSpinBox()
         for sp in (cx,cy): sp.setRange(-1000000,1000000); sp.setDecimals(6)
-        mode=QComboBox(); mode.addItems(['복사 (원본 유지 + 거울상 추가)','이동 (원본을 거울상으로 대체)'])
         bb=QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel); bb.accepted.connect(d.accept); bb.rejected.connect(d.reject)
         form.addRow(QLabel(f'대상: 선택한 {len(r):,}홀 (슬롯 제외)' if r else f'대상: 전체 {len(self.h):,}홀'+(f' + 슬롯 {len(self.slots):,}' if self.slots else '')))
-        form.addRow('축',axis); form.addRow('기준',base); form.addRow('기준 X (직접 입력)',cx); form.addRow('기준 Y (직접 입력)',cy); form.addRow('방식',mode); form.addRow(bb)
+        form.addRow('축',axis); form.addRow('기준',base); form.addRow('기준 X (직접 입력)',cx); form.addRow('기준 Y (직접 입력)',cy); form.addRow(QLabel('원본을 거울상으로 바꿉니다 (실행 취소 가능)')); form.addRow(bb)
         if not d.exec(): return
-        n,ux,uy=self.apply_mirror(('x','y','xy')[axis.currentIndex()],('center','origin','custom')[base.currentIndex()],('copy','move')[mode.currentIndex()],cx.value(),cy.value(),r)
+        n,ux,uy=self.apply_mirror(('x','y','xy')[axis.currentIndex()],('center','origin','custom')[base.currentIndex()],'move',cx.value(),cy.value(),r)
         self.statusBar().showMessage(f'미러 완료: {n:,}홀 | 기준 X {ux:.4f}, Y {uy:.4f} | 실행 취소 가능')
     # ---- 모드 전환 / 커서 ----
     def restore_cursor(self):
