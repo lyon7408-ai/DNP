@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from PySide6.QtWidgets import *
 from PySide6.QtCore import Qt, QAbstractTableModel, QModelIndex, QItemSelection, QItemSelectionModel, QPointF, QRectF, QPoint, QTimer
-from PySide6.QtGui import QColor, QPen, QBrush, QPainter, QAction, QActionGroup, QPolygonF, QPainterPath, QShortcut, QKeySequence
+from PySide6.QtGui import QCursor, QColor, QPen, QBrush, QPainter, QAction, QActionGroup, QPolygonF, QPainterPath, QShortcut, QKeySequence
 
 UNIT_MODES={'auto':'자동','mm':'mm (METRIC)','inch':'inch'}
 ZERO_MODES={'auto':'자동 판별','TZ':'TZ (앞자리 0 생략)','LZ':'LZ (뒷자리 0 생략)'}
@@ -312,6 +312,8 @@ class Window(QMainWindow):
         view_menu.addSeparator(); g2=QActionGroup(self); g2.setExclusive(True)
         for label,mode in (('홀 표시: 기본','base'),('홀 표시: 양각 (채움, 반투명)','raised'),('홀 표시: 음각 (속 비움)','sunken')):
             a=QAction(label,self); a.setCheckable(True); a.setChecked(mode=='base'); a.triggered.connect(lambda checked=False,m=mode:self.set_style(m)); g2.addAction(a); view_menu.addAction(a)
+        view_menu.addSeparator()
+        self.act_warp=QAction('휠 확대/축소 시 커서도 화면 중앙으로 이동',self); self.act_warp.setCheckable(True); self.act_warp.setChecked(True); view_menu.addAction(self.act_warp)
         ova=QAction('중첩 홀 빨간색 강조',self); ova.setCheckable(True); ova.toggled.connect(self.set_overlap); view_menu.addAction(ova)
         tba=QAction('홀 목록 표 보기',self); tba.setCheckable(True); tba.toggled.connect(self.table.setVisible); view_menu.addAction(tba)
         self.arrow_timer=QTimer(self); self.arrow_timer.setSingleShot(True); self.arrow_timer.setInterval(120); self.arrow_timer.timeout.connect(self.build_arrows)
@@ -327,11 +329,26 @@ class Window(QMainWindow):
         if self.draw_mode: return self.act_draw.setChecked(False)
         self.clear_card(); self.clear_hover()
     def wheel(self,e):
-        up=e.angleDelta().y()>0; f=1.2 if up else 1/1.2
-        pt=self.view.mapToScene(e.position().toPoint())
-        self.view.scale(f,f)
-        if up: self.view.centerOn(pt)          # 확대할 때 커서가 가리킨 곳이 화면 중앙으로 이동
+        """휠 확대/축소: 커서가 가리킨 곳을 항상 화면 중앙으로 이동 (도면 가장자리·축소 상태에서도).
+        커서도 화면 중앙으로 옮겨서, 휠을 계속 돌리면 같은 지점을 기준으로 확대/축소됨 (보기 메뉴에서 끌 수 있음)."""
+        dy=e.angleDelta().y()
+        if dy==0: return
+        v=self.view; f=1.2 if dy>0 else 1/1.2
+        pt=v.mapToScene(e.position().toPoint())
+        v.scale(f,f)
+        self.center_on_point(pt)
+        if self.act_warp.isChecked():
+            QCursor.setPos(v.viewport().mapToGlobal(v.viewport().rect().center()))
         self.arrow_timer.start()               # 확대/축소 후 화살표 간격을 다시 계산 (잠시 멈추면 실행)
+    def center_on_point(self,pt):
+        """pt를 화면 중앙에 놓음. 씬 범위가 모자라면(가장자리/축소) 중앙 정렬이 가능하도록 씬 범위를 넓힘."""
+        v=self.view; vp=v.viewport(); t=v.transform()
+        sx=abs(t.m11()) or 1.0; sy=abs(t.m22()) or 1.0
+        w=vp.width()/sx; h=vp.height()/sy
+        need=QRectF(pt.x()-w,pt.y()-h,2*w,2*h)
+        sr=self.scene.sceneRect()
+        if not sr.contains(need): self.scene.setSceneRect(sr.united(need))
+        v.centerOn(pt); v.centerOn(pt)        # 두 번째: 씬 범위 변경으로 스크롤바가 생겨 화면 크기가 바뀐 경우 보정
     def error(self,e): QMessageBox.warning(self,'확인',str(e))
     # ---- 실행 취소 / 다시 실행: 홀 목록 + 원본 + 파일 경로를 함께 복원 ----
     # over/warnings는 항상 새 리스트로 교체되므로(제자리 수정 없음) 참조만 저장해도 안전
