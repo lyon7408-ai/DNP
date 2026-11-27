@@ -16,7 +16,9 @@ PCB DRILL MASTER - 검증용 프로토타입 (v2.2)
 - ESC를 창 전체 단축키로 변경: 홀 목록 표 등에 포커스가 있어도 측정/이동/그리기 종료
 
 [실행] Windows 11에서 Python 설치 후 실행.bat 실행. 최초 의존성 설치에는 인터넷 필요.
-[EXE]  EXE_build.bat 실행 시 dist 폴더에 EXE 생성 (Windows에서 직접 빌드 필요).
+[EXE]  EXE_build.bat 실행 → dist\PCB_DRILL_MASTER.exe 생성 (Windows에서 빌드, 최초 1회 인터넷 필요).
+       별도 가상환경(.buildenv)에 PySide6 6.12.0 / PyInstaller 6.22.3 고정 설치 — 시스템 Python을 건드리지 않음.
+       또는 GitHub 저장소에 올리면 .github/workflows/build-exe.yml 이 Windows 서버에서 EXE를 자동 빌드 (Actions → Artifacts).
 [CSV]  헤더: x,y,diameter,tool (mm).
 
 [지원]

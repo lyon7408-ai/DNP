@@ -1,0 +1,30 @@
+# GitHub에 올리면 Windows 서버에서 EXE를 자동으로 빌드합니다.
+# 결과: Actions 탭 → 실행 기록 → Artifacts 의 PCB_DRILL_MASTER-windows (zip 안에 .exe)
+name: Build Windows EXE
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: python -m pip install PySide6==6.12.0 pyinstaller==6.22.3
+      - name: Build
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PCB_DRILL_MASTER main.py
+      - name: Smoke test (start, then stop after 10s)
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $p = Start-Process dist\PCB_DRILL_MASTER.exe -PassThru
+          Start-Sleep 10
+          if ($p.HasExited) { throw "EXE exited early (code $($p.ExitCode))" }
+          Stop-Process $p
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PCB_DRILL_MASTER-windows
+          path: dist/PCB_DRILL_MASTER.exe
