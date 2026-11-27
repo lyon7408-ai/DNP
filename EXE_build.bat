@@ -24,7 +24,7 @@ echo [2/3] Installing PySide6 6.12.0 / PyInstaller 6.22.3 ...
 %VPY% -m pip install --disable-pip-version-check -q PySide6==6.12.0 pyinstaller==6.22.3 || goto :fail
 
 echo [3/3] Building EXE...
-%VPY% -m PyInstaller --noconfirm --clean --onefile --windowed --name PCB_DRILL_MASTER main.py || goto :fail
+%VPY% -m PyInstaller --noconfirm --clean --onefile --windowed --icon icon.ico --name PCB_DRILL_MASTER main.py || goto :fail
 
 echo.
 echo [OK] Build complete: %~dp0dist\PCB_DRILL_MASTER.exe

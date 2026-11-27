@@ -4,8 +4,8 @@ from itertools import chain
 from datetime import datetime
 from pathlib import Path
 from PySide6.QtWidgets import *
-from PySide6.QtCore import Qt, QAbstractTableModel, QModelIndex, QItemSelection, QItemSelectionModel, QPointF, QRectF, QPoint, QTimer
-from PySide6.QtGui import QPainterPathStroker, QCursor, QColor, QPen, QBrush, QPainter, QAction, QActionGroup, QPolygonF, QPainterPath, QShortcut, QKeySequence
+from PySide6.QtCore import QSize, QLineF, Qt, QAbstractTableModel, QModelIndex, QItemSelection, QItemSelectionModel, QPointF, QRectF, QPoint, QTimer
+from PySide6.QtGui import QFont, QPixmap, QIcon, QPalette, QPainterPathStroker, QCursor, QColor, QPen, QBrush, QPainter, QAction, QActionGroup, QPolygonF, QPainterPath, QShortcut, QKeySequence
 
 UNIT_MODES={'auto':'자동','mm':'mm (METRIC)','inch':'inch'}
 ZERO_MODES={'auto':'자동 판별','TZ':'TZ (앞자리 0 생략)','LZ':'LZ (뒷자리 0 생략)'}
@@ -252,9 +252,152 @@ def arrow_positions(segs,scale,spacing_px=20.0,budget=6000):
             t=(k+0.5)/n; out.append((x1+(x2-x1)*t,y1+(y2-y1)*t,x2-x1,y2-y1,c))
     return out
 
+# ======================= 화면 테마 / 아이콘 =======================
+APP_NAME='PCB DRILL MASTER'; APP_VERSION='2.11'
+ACCENT='#2f9bff'; BG='#1b1f27'; PANEL='#232833'; PANEL2='#2b313d'; LINE='#3a4150'; TEXT='#d8dee9'; MUTED='#8b95a7'
+QSS=f"""
+* {{ font-family: "Malgun Gothic","Segoe UI","Noto Sans CJK KR",sans-serif; font-size: 9pt; color: {TEXT}; }}
+QMainWindow, QDialog {{ background: {BG}; }}
+QMenuBar {{ background: {PANEL}; border-bottom: 1px solid {LINE}; padding: 2px; }}
+QMenuBar::item {{ padding: 5px 10px; border-radius: 4px; background: transparent; }}
+QMenuBar::item:selected {{ background: {PANEL2}; }}
+QMenu {{ background: {PANEL}; border: 1px solid {LINE}; padding: 4px; }}
+QMenu::item {{ padding: 6px 28px 6px 24px; border-radius: 4px; }}
+QMenu::item:selected {{ background: {ACCENT}; color: white; }}
+QMenu::item:disabled {{ color: {MUTED}; }}
+QMenu::separator {{ height: 1px; background: {LINE}; margin: 4px 8px; }}
+QMenu::indicator {{ width: 14px; height: 14px; left: 6px; }}
+QToolBar {{ background: {PANEL}; border: none; border-bottom: 1px solid {LINE}; padding: 3px 6px; spacing: 2px; }}
+QToolBar::separator {{ width: 1px; background: {LINE}; margin: 6px 6px; }}
+QToolButton {{ background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 4px 6px; color: {TEXT}; }}
+QToolButton:hover {{ background: {PANEL2}; border-color: {LINE}; }}
+QToolButton:pressed, QToolButton:checked {{ background: #1f4f80; border-color: {ACCENT}; color: white; }}
+QPushButton {{ background: {PANEL2}; border: 1px solid {LINE}; border-radius: 5px; padding: 6px 12px; }}
+QPushButton:hover {{ border-color: {ACCENT}; }}
+QPushButton:pressed {{ background: #1f4f80; }}
+QPushButton#danger {{ background: #4a2329; border-color: #7a3540; }}
+QPushButton#danger:hover {{ background: #5e2b33; border-color: #e5484d; }}
+QLabel#panelTitle {{ font-weight: bold; font-size: 10pt; color: white; padding: 8px 10px 6px 10px; background: {PANEL}; border-bottom: 1px solid {LINE}; }}
+QWidget#leftPanel {{ background: {PANEL}; border-right: 1px solid {LINE}; }}
+QListWidget {{ background: {PANEL}; border: none; outline: none; padding: 4px; }}
+QListWidget::item {{ padding: 5px 4px; border-radius: 4px; }}
+QListWidget::item:hover {{ background: {PANEL2}; }}
+QListWidget::item:selected {{ background: #1f4f80; color: white; }}
+QListWidget::indicator, QTableView::indicator {{ width: 15px; height: 15px; }}
+QTableView, QTableWidget, QPlainTextEdit, QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
+    background: #161a21; border: 1px solid {LINE}; border-radius: 4px; selection-background-color: {ACCENT}; selection-color: white; }}
+QTableView {{ gridline-color: {LINE}; alternate-background-color: #1b2029; }}
+QHeaderView::section {{ background: {PANEL2}; border: none; border-right: 1px solid {LINE}; border-bottom: 1px solid {LINE}; padding: 5px; font-weight: bold; }}
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{ padding: 4px 6px; min-height: 20px; }}
+QComboBox QAbstractItemView {{ background: {PANEL}; border: 1px solid {LINE}; selection-background-color: {ACCENT}; }}
+QStatusBar {{ background: {PANEL}; border-top: 1px solid {LINE}; color: {MUTED}; }}
+QStatusBar QLabel {{ color: {TEXT}; padding: 0 10px; border-left: 1px solid {LINE}; }}
+QStatusBar QLabel#warnBadge {{ color: #f5a524; }}
+QSplitter::handle {{ background: {LINE}; }}
+QSplitter::handle:horizontal {{ width: 1px; }}
+QScrollBar:vertical {{ background: transparent; width: 11px; margin: 0; }}
+QScrollBar:horizontal {{ background: transparent; height: 11px; margin: 0; }}
+QScrollBar::handle {{ background: #485062; border-radius: 4px; min-height: 24px; min-width: 24px; margin: 2px; }}
+QScrollBar::handle:hover {{ background: #5a6478; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+QToolTip {{ background: {PANEL2}; color: {TEXT}; border: 1px solid {LINE}; padding: 4px 6px; }}
+QDialogButtonBox QPushButton {{ min-width: 72px; }}
+QMessageBox QLabel {{ color: {TEXT}; }}
+"""
+def make_icon(kind,size=32,color='#d8dee9'):
+    """간단한 선 아이콘 (이미지 파일 없이 코드로 그림 — 오프라인/단일 EXE에서도 동작)."""
+    pm=QPixmap(size,size); pm.fill(Qt.transparent); p=QPainter(pm); p.setRenderHint(QPainter.Antialiasing)
+    s=size/32.0; p.scale(s,s); pen=QPen(QColor(color)); pen.setWidthF(2.2); pen.setCapStyle(Qt.RoundCap); pen.setJoinStyle(Qt.RoundJoin); p.setPen(pen); p.setBrush(Qt.NoBrush)
+    acc=QColor(ACCENT); red=QColor('#e5484d')
+    if kind=='open':
+        p.drawPolyline(QPolygonF([QPointF(4,9),QPointF(12,9),QPointF(15,12),QPointF(28,12),QPointF(28,26),QPointF(4,26),QPointF(4,9)]))
+        p.setPen(QPen(acc,2.2)); p.drawLine(QPointF(16,16),QPointF(16,23)); p.drawLine(QPointF(12.5,19.5),QPointF(16,16)); p.drawLine(QPointF(19.5,19.5),QPointF(16,16))
+    elif kind=='save':
+        p.drawRoundedRect(QRectF(5,5,22,22),3,3); p.drawRect(QRectF(10,5,12,7)); p.setPen(QPen(acc,2.2)); p.drawRect(QRectF(10,17,12,8))
+    elif kind in ('undo','redo'):
+        path=QPainterPath(); path.moveTo(9,13); path.cubicTo(14,6,26,8,26,18); path.cubicTo(26,24,20,27,15,26)
+        if kind=='redo': p.translate(32,0); p.scale(-1,1)
+        p.drawPath(path); p.drawLine(QPointF(9,13),QPointF(9,6)); p.drawLine(QPointF(9,13),QPointF(16,13))
+    elif kind=='fit':
+        for x,y,dx,dy in ((5,5,1,1),(27,5,-1,1),(5,27,1,-1),(27,27,-1,-1)):
+            p.drawLine(QPointF(x,y),QPointF(x+6*dx,y)); p.drawLine(QPointF(x,y),QPointF(x,y+6*dy))
+        p.setPen(QPen(acc,2.2)); p.drawEllipse(QPointF(16,16),5,5)
+    elif kind=='add':
+        p.drawEllipse(QPointF(14,18),8,8); p.setPen(QPen(acc,2.6)); p.drawLine(QPointF(24,4),QPointF(24,14)); p.drawLine(QPointF(19,9),QPointF(29,9))
+    elif kind=='erase':
+        dp=QPen(QColor(color),1.8); dp.setStyle(Qt.DashLine); p.setPen(dp); p.drawRect(QRectF(4,6,20,16))
+        p.setPen(QPen(QColor(color),2.2)); p.drawEllipse(QPointF(11,13),2.5,2.5); p.drawEllipse(QPointF(18,16),2.5,2.5)
+        p.setPen(QPen(red,2.6)); p.drawLine(QPointF(20,20),QPointF(28,28)); p.drawLine(QPointF(28,20),QPointF(20,28))
+    elif kind=='measure':
+        p.drawLine(QPointF(5,27),QPointF(27,5)); p.drawEllipse(QPointF(7,25),3,3); p.drawEllipse(QPointF(25,7),3,3)
+        p.setPen(QPen(acc,2.0))
+        for t in (0.35,0.5,0.65): x=5+22*t; y=27-22*t; p.drawLine(QPointF(x-2.5,y-2.5),QPointF(x+2.5,y+2.5))
+    elif kind=='mirror':
+        dp=QPen(acc,2.0); dp.setStyle(Qt.DashLine); p.setPen(dp); p.drawLine(QPointF(16,3),QPointF(16,29)); p.setPen(pen)
+        p.drawPolygon(QPolygonF([QPointF(13,8),QPointF(13,24),QPointF(4,24)])); p.drawPolygon(QPolygonF([QPointF(19,8),QPointF(19,24),QPointF(28,24)]))
+    elif kind=='info':
+        p.drawEllipse(QPointF(16,16),12,12); p.setPen(QPen(acc,3)); p.drawLine(QPointF(16,14),QPointF(16,23)); p.drawPoint(QPointF(16,9.5))
+    elif kind=='order':
+        pts=[QPointF(6,24),QPointF(13,10),QPointF(20,22),QPointF(27,8)]
+        p.drawPolyline(QPolygonF(pts)); p.setBrush(acc); p.setPen(Qt.NoPen)
+        for q in pts: p.drawEllipse(q,2.6,2.6)
+    elif kind=='move':
+        for a,b,c in (((16,4),(16,28),0),((4,16),(28,16),1)): p.drawLine(QPointF(*a),QPointF(*b))
+        for x,y,dx,dy in ((16,4,0,1),(16,28,0,-1),(4,16,1,0),(28,16,-1,0)):
+            p.drawLine(QPointF(x,y),QPointF(x+4*dx-4*dy,y+4*dy-4*dx)); p.drawLine(QPointF(x,y),QPointF(x+4*dx+4*dy,y+4*dy+4*dx))
+    elif kind=='app':
+        p.setPen(Qt.NoPen); p.setBrush(QColor('#13324f')); p.drawRoundedRect(QRectF(1,1,30,30),7,7)
+        p.setPen(QPen(acc,2.4)); p.setBrush(Qt.NoBrush); p.drawEllipse(QPointF(16,16),9,9)
+        p.setPen(QPen(QColor('white'),1.8)); p.drawLine(QPointF(16,3),QPointF(16,29)); p.drawLine(QPointF(3,16),QPointF(29,16))
+        p.setBrush(QColor('white')); p.setPen(Qt.NoPen); p.drawEllipse(QPointF(16,16),3,3)
+    p.end(); return QIcon(pm)
+def swatch_icon(color,size=14):
+    pm=QPixmap(size,size); pm.fill(Qt.transparent); p=QPainter(pm); p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(QPen(QColor(color).lighter(140),1)); p.setBrush(QColor(color)); p.drawEllipse(QRectF(1.5,1.5,size-3,size-3)); p.end(); return QIcon(pm)
+def apply_theme(app):
+    app.setStyle('Fusion')
+    pal=QPalette()
+    for role,c in ((QPalette.Window,BG),(QPalette.WindowText,TEXT),(QPalette.Base,'#161a21'),(QPalette.AlternateBase,PANEL),(QPalette.Text,TEXT),
+                   (QPalette.Button,PANEL2),(QPalette.ButtonText,TEXT),(QPalette.Highlight,ACCENT),(QPalette.HighlightedText,'#ffffff'),
+                   (QPalette.ToolTipBase,PANEL2),(QPalette.ToolTipText,TEXT),(QPalette.PlaceholderText,MUTED)):
+        pal.setColor(role,QColor(c))
+    pal.setColor(QPalette.Disabled,QPalette.Text,QColor(MUTED)); pal.setColor(QPalette.Disabled,QPalette.ButtonText,QColor(MUTED))
+    # 체크박스: 어두운 배경에서도 잘 보이도록 직접 그린 체크 표시를 임시 폴더에 저장해 사용 (인터넷 불필요)
+    import tempfile
+    ck=Path(tempfile.gettempdir())/'pcb_drill_master_check.png'
+    try:
+        pm=QPixmap(30,30); pm.fill(Qt.transparent); p=QPainter(pm); p.setRenderHint(QPainter.Antialiasing)
+        pen=QPen(QColor('white'),4.2); pen.setCapStyle(Qt.RoundCap); pen.setJoinStyle(Qt.RoundJoin); p.setPen(pen)
+        p.drawPolyline(QPolygonF([QPointF(7,15.5),QPointF(12.5,21),QPointF(23,9.5)])); p.end(); pm.save(str(ck))
+        url=ck.as_posix()
+        extra=f"""
+QListWidget::indicator:unchecked, QCheckBox::indicator:unchecked, QMenu::indicator:non-exclusive:unchecked {{ border: 1.5px solid #6b7488; border-radius: 3px; background: #161a21; }}
+QListWidget::indicator:unchecked:hover, QCheckBox::indicator:unchecked:hover {{ border-color: {ACCENT}; }}
+QListWidget::indicator:checked, QCheckBox::indicator:checked, QMenu::indicator:non-exclusive:checked {{ border: 1.5px solid {ACCENT}; border-radius: 3px; background: {ACCENT}; image: url("{url}"); }}
+"""
+    except Exception: extra=''
+    app.setPalette(pal); app.setStyleSheet(QSS+extra); app.setWindowIcon(make_icon('app',64))
+
 class DrillView(QGraphicsView):
     def __init__(self,scene,win): super().__init__(scene); self.win=win; self._pan=None; self._erase0=None
     def wheelEvent(self,e): self.win.wheel(e)
+    CANVAS=QColor('#0f141b'); GRID_MINOR=QColor('#161d27'); GRID_MAJOR=QColor('#1f2935'); AXIS=QColor('#2c4a68')
+    def drawBackground(self,p,rect):
+        """CAM 스타일 배경: 확대 배율에 맞춰 1-10-100 단위 격자(화면에서 최소 12px 간격) + 원점 축."""
+        p.fillRect(rect,self.CANVAS)
+        sc=abs(self.transform().m11()) or 1.0; step=10.0**math.floor(math.log10(max(12.0/sc,1e-6)))
+        if step*sc<12: step*=10
+        if (rect.width()/step)>600 or (rect.height()/step)>600: return
+        for k,(st,col) in enumerate(((step,self.GRID_MINOR),(step*10,self.GRID_MAJOR))):
+            pen=QPen(col); pen.setCosmetic(True); pen.setWidth(1); p.setPen(pen); lines=[]
+            x=math.floor(rect.left()/st)*st
+            while x<=rect.right(): lines.append(QLineF(x,rect.top(),x,rect.bottom())); x+=st
+            y=math.floor(rect.top()/st)*st
+            while y<=rect.bottom(): lines.append(QLineF(rect.left(),y,rect.right(),y)); y+=st
+            p.drawLines(lines)
+        pen=QPen(self.AXIS); pen.setCosmetic(True); pen.setWidth(1); p.setPen(pen)
+        p.drawLine(QLineF(rect.left(),0,rect.right(),0)); p.drawLine(QLineF(0,rect.top(),0,rect.bottom()))
     def dragEnterEvent(self,e): self.win.dragEnterEvent(e)
     def dragMoveEvent(self,e): self.win.dragMoveEvent(e)
     def dropEvent(self,e): self.win.dropEvent(e)
@@ -262,7 +405,7 @@ class DrillView(QGraphicsView):
         if self._pan is not None:      # 오른쪽/가운데 버튼 드래그 = 화면 이동
             p=e.position(); dx=p.x()-self._pan.x(); dy=p.y()-self._pan.y(); self._pan=p
             hb=self.horizontalScrollBar(); vb=self.verticalScrollBar(); hb.setValue(int(hb.value()-dx)); vb.setValue(int(vb.value()-dy)); return
-        w=self.win
+        w=self.win; w.update_coords(e.position())
         if w.mv: w.move_drag(e); return
         if w.measuring: w.measure_move(e)
         elif w.draw_mode: w.draw_move(e)
@@ -312,20 +455,24 @@ class HoleModel(QAbstractTableModel):
 class Window(QMainWindow):
     MAX_HISTORY=20
     def __init__(self):
-        super().__init__(); self.setWindowTitle('PCB DRILL MASTER | 검증용 프로토타입'); self.resize(1250,780)
+        super().__init__(); self.setWindowTitle(self.TITLE); self.resize(1360,860)
         self.h=[]; self.original=[]; self.history=[]; self.future=[]; self.path=None; self.over=[]; self.items=[]; self.warnings=[]; self.ov_items=[]; self.auto_mode='off'; self.measuring=False; self.m_a=None; self.m_tmp=[]; self.m_final=[]; self.style_mode='base'; self.show_overlap=False; self.h_tmp=[]; self.card_items=[]; self.arrow_segs=[]; self.arrow_heads=[]; self.draw_added=0; self.tool_count={}; self.tool_dia={}; self.tool_items={}; self.hl_tools=set(); self.hot=set(); self.move_mode=False; self.draw_mode=False; self.erase_mode=False; self.mv=None; self.draw_cfg={'tool':1,'dia':0.3,'snap':0.0}
         self.sel=[]; self._ovl=None; self.slots=[]; self.slot_count={}   # slots: [x1,y1,x2,y2,직경,tool] (G85)
         self.scene=QGraphicsScene(self); self.setAcceptDrops(True); self.view=DrillView(self.scene,self); self.view.setAcceptDrops(True); self.view.viewport().setAcceptDrops(True); self.view.viewport().setMouseTracking(True); self.view.setRenderHint(QPainter.Antialiasing)
-        self.view.setDragMode(QGraphicsView.RubberBandDrag); self.view.setBackgroundBrush(QColor('#101b2b'))
+        self.view.setDragMode(QGraphicsView.RubberBandDrag); self.view.setFrameShape(QFrame.NoFrame)
         self.view.setTransformationAnchor(QGraphicsView.AnchorUnderMouse); self.view.setResizeAnchor(QGraphicsView.AnchorUnderMouse)
         self.model=HoleModel(self); self.table=QTableView(); self.table.setModel(self.model)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows); self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.selectionModel().selectionChanged.connect(self.select_table); self.scene.selectionChanged.connect(self.select_scene)
         self.info=QListWidget(); self.info.itemChanged.connect(self.on_tool_check)
-        left=QWidget(); lv=QVBoxLayout(left); lv.setContentsMargins(0,0,0,0); lv.addWidget(self.info)
-        bdel=QPushButton('체크한 T코드 삭제'); bdel.clicked.connect(self.delete_checked_tools); lv.addWidget(bdel)
-        bclr=QPushButton('체크 모두 해제'); bclr.clicked.connect(self.clear_tool_checks); lv.addWidget(bclr)
-        split=QSplitter(); split.addWidget(left); split.addWidget(self.view); split.addWidget(self.table); split.setSizes([190,1100,350]); self.setCentralWidget(split); self.table.setVisible(False)
+        left=QWidget(); left.setObjectName('leftPanel'); lv=QVBoxLayout(left); lv.setContentsMargins(0,0,0,8); lv.setSpacing(6)
+        title=QLabel('공구 목록  (T코드)'); title.setObjectName('panelTitle'); lv.addWidget(title); lv.addWidget(self.info,1)
+        btns=QHBoxLayout(); btns.setContentsMargins(8,0,8,0); btns.setSpacing(6)
+        bclr=QPushButton('체크 해제'); bclr.setToolTip('모든 T코드 체크 해제'); bclr.clicked.connect(self.clear_tool_checks); btns.addWidget(bclr)
+        bdel=QPushButton('체크 T코드 삭제'); bdel.setObjectName('danger'); bdel.setToolTip('체크한 T코드의 홀·슬롯 삭제 (실행 취소 가능)'); bdel.clicked.connect(self.delete_checked_tools); btns.addWidget(bdel)
+        lv.addLayout(btns); left.setMinimumWidth(230)
+        self.table.setAlternatingRowColors(True); self.table.verticalHeader().setVisible(False); self.table.horizontalHeader().setStretchLastSection(True)
+        split=QSplitter(); split.setHandleWidth(1); split.addWidget(left); split.addWidget(self.view); split.addWidget(self.table); split.setSizes([250,1100,360]); split.setStretchFactor(1,1); self.setCentralWidget(split); self.table.setVisible(False)
         menus=[('파일',[('열기',self.load),('겹쳐 보기',self.overlay),('겹쳐 보기 모두 지우기',self.clear_layers),('CSV 가져오기',self.import_csv),('새 데이터',self.new),('드릴 데이터 저장 (다운로드)',self.save),('CSV로 저장',self.save_csv),('PNG 저장',self.png)]),
                ('편집',[('홀 추가 (직경 지정 → 클릭)',self.add),('좌표로 홀 추가...',self.add_by_coord),('선택 홀 수정',self.edit),('삭제',self.delete),('복제',self.duplicate),('실행 취소',self.undo),('다시 실행',self.redo),('미러...',self.mirror_dialog),('홀 그리기 설정...',self.draw_settings)]),
                ('보기',[('전체 맞춤',self.fit),('이동 모드',lambda:self.view.setDragMode(QGraphicsView.ScrollHandDrag)),('선택 모드',lambda:self.view.setDragMode(QGraphicsView.RubberBandDrag)),('순서 화살표 표시',self.show_order),('직경별 전체 순서 화살표',self.show_diameter),('화살표 지우기',self.clear_overlay)]),
@@ -363,12 +510,31 @@ class Window(QMainWindow):
         ova=QAction('중첩 홀 빨간색 강조',self); ova.setCheckable(True); ova.toggled.connect(self.set_overlap); view_menu.addAction(ova)
         tba=QAction('홀 목록 표 보기',self); tba.setCheckable(True); tba.toggled.connect(self.table.setVisible); view_menu.addAction(tba)
         self.arrow_timer=QTimer(self); self.arrow_timer.setSingleShot(True); self.arrow_timer.setInterval(120); self.arrow_timer.timeout.connect(self.build_arrows)
-        bar=self.addToolBar('도구')
-        for label,fn in (('홀 추가',self.add),('드릴 데이터 저장',self.save),('실행 취소',self.undo)):
-            a=QAction(label,self); a.triggered.connect(lambda checked=False,f=fn:f()); bar.addAction(a)
-        bar.addAction(self.act_erase); self.act_erase.setIconText('범위 삭제')
+        bar=self.addToolBar('도구'); bar.setMovable(False); bar.setIconSize(QSize(22,22)); bar.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        def tb(icon,label,fn,tip,key=None):
+            a=QAction(make_icon(icon),label,self); a.setToolTip(tip+(f'  ({QKeySequence(key).toString()})' if key else '')); a.triggered.connect(lambda checked=False,f=fn:f())
+            if key: a.setShortcut(key)
+            bar.addAction(a); return a
+        tb('open','열기',self.load,'드릴 파일 열기',QKeySequence.Open); tb('save','저장',self.save,'드릴 데이터 저장 (Excellon)',QKeySequence.Save); bar.addSeparator()
+        tb('undo','실행 취소',self.undo,'실행 취소',QKeySequence.Undo); tb('redo','다시 실행',self.redo,'다시 실행',QKeySequence.Redo); bar.addSeparator()
+        tb('fit','전체 보기',self.fit,'전체 맞춤','F'); bar.addSeparator()
+        tb('add','홀 추가',self.add,'직경 입력 후 도면을 클릭해 홀 추가')
+        for act,icon,label,tip in ((self.act_erase,'erase','범위 삭제','드래그한 범위의 홀 삭제 (ESC: 종료)'),(self.act_move,'move','홀 이동','선택한 홀을 드래그로 이동 (ESC: 취소)')):
+            act.setIcon(make_icon(icon)); act.setIconText(label); act.setToolTip(tip); bar.addAction(act)
+        tb('mirror','미러',self.mirror_dialog,'좌우/상하/점대칭 미러'); bar.addSeparator()
+        tb('measure','거리 측정',self.start_measure,'두 홀을 클릭해 거리 측정 (ESC: 종료)'); tb('order','가공 순서',self.show_order,'가공 순서 화살표 표시'); bar.addSeparator()
+        tb('info','종합 정보',self.show_info,'파일 요약 · 공구별 홀 수 · 오류 검사')
+        # --- 상태 표시줄 (CAM 스타일 고정 칸) ---
+        sb=self.statusBar(); sb.setSizeGripEnabled(False)
+        self.lbl_count=QLabel('홀 0'); self.lbl_xy=QLabel('X  —    Y  —'); self.lbl_zoom=QLabel('배율 —'); self.lbl_badge=QLabel('검증용 · CNC 투입 전 원본 대조'); self.lbl_badge.setObjectName('warnBadge')
+        self.lbl_xy.setMinimumWidth(250); self.lbl_zoom.setMinimumWidth(130); self.lbl_count.setMinimumWidth(150)
+        for wdg in (self.lbl_count,self.lbl_xy,self.lbl_zoom,self.lbl_badge): sb.addPermanentWidget(wdg)
         self.esc=QShortcut(QKeySequence(Qt.Key_Escape),self); self.esc.setContext(Qt.WindowShortcut); self.esc.activated.connect(self.on_escape)
-        self.statusBar().showMessage('검증용 — 실제 CNC 투입 금지'); self.refresh()
+        self.statusBar().showMessage('준비'); self.refresh()
+    def update_coords(self,pos):
+        pt=self.view.mapToScene(pos.toPoint()); self.lbl_xy.setText(f'X {pt.x():10.3f}   Y {-pt.y():10.3f}  mm')
+    def update_zoom(self):
+        sc=abs(self.view.transform().m11()); self.lbl_zoom.setText(f'1 mm = {sc:,.1f} px' if sc>=1 else f'1 px = {1/sc:,.2f} mm' if sc>0 else '배율 —')
     def on_escape(self):
         """ESC: 측정 종료 → 이동 취소 → 그리기 종료 → 정보 카드/호버 닫기 (우선순위 순)."""
         if self.measuring: return self.stop_measure()
@@ -388,6 +554,7 @@ class Window(QMainWindow):
         if self.act_warp.isChecked():
             QCursor.setPos(v.viewport().mapToGlobal(v.viewport().rect().center()))
         self.arrow_timer.start()               # 확대/축소 후 화살표 간격을 다시 계산 (잠시 멈추면 실행)
+        self.update_zoom()
     def center_on_point(self,pt):
         """pt를 화면 중앙에 놓음. 씬 범위가 모자라면(가장자리/축소) 중앙 정렬이 가능하도록 씬 범위를 넓힘."""
         v=self.view; vp=v.viewport(); t=v.transform()
@@ -442,13 +609,14 @@ class Window(QMainWindow):
         lay.addWidget(QLabel('<b>파일 요약</b>')); lab=QLabel(summary); lab.setTextInteractionFlags(Qt.TextSelectableByMouse); lay.addWidget(lab)
         lay.addWidget(QLabel('<b>공구별 홀 수 / 직경</b>'))
         tb=QTableWidget(len(rows),3); tb.setHorizontalHeaderLabels(['Tool','직경 (mm)','홀 수']); tb.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tb.verticalHeader().setVisible(False); tb.setAlternatingRowColors(True); tb.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch); tb.setSelectionBehavior(QAbstractItemView.SelectRows)
         for i,r in enumerate(rows):
             for j,v in enumerate(r): tb.setItem(i,j,QTableWidgetItem(v))
         lay.addWidget(tb,3)
         lay.addWidget(QLabel('<b>오류 검사</b>')); e=QPlainTextEdit(issue_text); e.setReadOnly(True); lay.addWidget(e,1)
         lay.addWidget(QLabel('<b>파서 경고 / 원본 비교</b>')); nt=QPlainTextEdit(notes); nt.setReadOnly(True); lay.addWidget(nt,2)
         b=QPushButton('닫기'); b.clicked.connect(d.accept); lay.addWidget(b); d.exec()
-    TITLE='PCB DRILL MASTER | 검증용 프로토타입'
+    TITLE=f'{APP_NAME}  v{APP_VERSION}'
     HL_COLOR='#ffffff'; MOVE_MAX=5000; BASE_COLOR='#4dd2ff'; LAYER_COLORS=['#ff9f43','#e056fd','#2ed573','#ffd32a','#ff6b6b','#a29bfe']
     def load(self):
         p,_=QFileDialog.getOpenFileName(self,'드릴 파일 열기','','All (*)')   # 확장자가 제각각이라 항상 모든 파일 표시
@@ -545,17 +713,24 @@ class Window(QMainWindow):
     def fill_legend(self):
         self.info.blockSignals(True); self.info.clear(); layers=self.over
         if layers:
-            self.info.addItem('── 겹쳐 보기 ──')
-            it=QListWidgetItem(f'● 기준: {self.path.name if self.path else "현재 데이터"} ({len(self.h):,}홀)'); it.setForeground(QBrush(QColor(self.BASE_COLOR))); self.info.addItem(it)
+            self.legend_header('겹쳐 보기')
+            it=QListWidgetItem(swatch_icon(self.BASE_COLOR),f'기준: {self.path.name if self.path else "현재 데이터"} ({len(self.h):,}홀)'); self.info.addItem(it)
             for k,L in enumerate(layers):
-                it=QListWidgetItem(f'● 겹침{k+1}: {L["name"]} ({len(L["holes"]):,}홀)'); it.setForeground(QBrush(QColor(L['color']))); self.info.addItem(it)
-            self.info.addItem('※ 채움=기준, 링=겹침 파일 (기본 표시)'); self.info.addItem('── 공구별 ──')
+                it=QListWidgetItem(swatch_icon(L['color']),f'겹침{k+1}: {L["name"]} ({len(L["holes"]):,}홀)'); self.info.addItem(it)
+            self.legend_note('채움 = 기준, 링 = 겹침 파일'); self.legend_header('공구별')
         for t in sorted(set(self.tool_count)|set(self.slot_count)):
             n=self.tool_count.get(t,0); k=self.slot_count.get(t,0)
-            it=QListWidgetItem(f'T{t:02d}  Ø{self.tool_dia.get(t,0):.4f} : {n:,} 홀'+(f' + 슬롯 {k:,}' if k else '')); it.setData(Qt.UserRole,t)
+            col=self.BASE_COLOR if self.over else QColor.fromHsv((t*67)%360,190,240).name()
+            it=QListWidgetItem(swatch_icon(col),f'T{t:02d}   Ø{self.tool_dia.get(t,0):.3f}   {n:,}홀'+(f' + 슬롯 {k:,}' if k else '')); it.setData(Qt.UserRole,t)
+            it.setToolTip(f'T{t:02d}  직경 {self.tool_dia.get(t,0):.4f} mm\n홀 {n:,}개'+(f'\n슬롯 {k:,}개' if k else '')+'\n체크 → 흰색 강조')
             it.setFlags(it.flags()|Qt.ItemIsUserCheckable); it.setCheckState(Qt.Checked if t in self.hl_tools else Qt.Unchecked); self.info.addItem(it)
-        if self.tool_count or self.slot_count: self.info.addItem('※ 체크 → 흰색 강조 (여러 개 가능)\n※ [체크한 T코드 삭제]로 해당 홀 삭제')
+        if self.tool_count or self.slot_count: self.legend_note('체크 → 흰색 강조 (여러 개 가능)')
+        else: self.legend_note('파일 > 열기 또는 창에 파일을 끌어다 놓으세요')
         self.info.blockSignals(False)
+    def legend_header(self,text):
+        it=QListWidgetItem(text.upper()); it.setFlags(Qt.NoItemFlags); f=it.font(); f.setBold(True); f.setPointSizeF(8); it.setFont(f); it.setForeground(QBrush(QColor(MUTED))); self.info.addItem(it)
+    def legend_note(self,text):
+        it=QListWidgetItem(text); it.setFlags(Qt.NoItemFlags); f=it.font(); f.setPointSizeF(8); it.setFont(f); it.setForeground(QBrush(QColor(MUTED))); self.info.addItem(it)
     def on_tool_check(self,item):
         t=item.data(Qt.UserRole)
         if t is not None: self.set_tool_checked(int(t),item.checkState()==Qt.Checked)
@@ -650,14 +825,16 @@ class Window(QMainWindow):
         self.tool_count=counts; self.tool_dia=diam; self.slot_count=scount; self.model.reload(); self.fill_legend(); self.pad_scene_rect()
         self.view.setUpdatesEnabled(True); sm.blockSignals(False); self.scene.blockSignals(False)
         mode={'base':'기본','raised':'양각','sunken':'음각'}[self.style_mode]
-        self.statusBar().showMessage(f'전체 {len(self.h):,} 홀'+(f' + 슬롯 {len(self.slots):,}' if self.slots else '')+f' | 공구 {len(set(counts)|set(scount))}개 | 표시: {mode}'+(f' | 중첩 홀 {len(hot):,}개 강조' if self.show_overlap else '')+' | 검증용')
+        self.statusBar().showMessage(f'전체 {len(self.h):,} 홀'+(f' + 슬롯 {len(self.slots):,}' if self.slots else '')+f' | 공구 {len(set(counts)|set(scount))}개 | 표시: {mode}'+(f' | 중첩 홀 {len(hot):,}개 강조' if self.show_overlap else ''))
+        self.lbl_count.setText(f'홀 {len(self.h):,}'+(f'  ·  슬롯 {len(self.slots):,}' if self.slots else '')+f'  ·  공구 {len(set(counts)|set(scount))}'); self.update_zoom()
     def fit(self):
         r=self.data_rect()
         if r.isNull() or not r.isValid():
             if not self.h and not self.over: return
             r=QRectF(r.x(),r.y(),max(r.width(),0.0),max(r.height(),0.0))
         if r.width()<5 and r.height()<5: r=r.adjusted(-5,-5,5,5)
-        self.view.fitInView(r,Qt.KeepAspectRatio)
+        m=max(r.width(),r.height())*0.03; r=r.adjusted(-m,-m,m,m)          # 가장자리 여백 3%
+        self.view.fitInView(r,Qt.KeepAspectRatio); self.update_zoom()
     # ---- 선택: self.sel(정렬된 행 번호)이 기준. 표 선택은 연속 구간으로 묶어 한 번에 반영 ----
     def rows(self): return list(self.sel)
     @staticmethod
@@ -1186,4 +1363,5 @@ class Window(QMainWindow):
             for x,y,d,t in self.h: wr.writerow([f'{x:.9f}',f'{y:.9f}',f'{d:.9f}',t])
         self.statusBar().showMessage(f'CSV 저장 완료: {p} ({len(self.h):,}홀)'+(f' — 슬롯 {len(self.slots):,}개는 CSV 형식에 담을 수 없어 제외 (드릴 데이터 저장에는 포함)' if self.slots else ''))
 if __name__=='__main__':
-    app=QApplication(sys.argv); w=Window(); w.show(); sys.exit(app.exec())
+    app=QApplication(sys.argv); app.setApplicationName(APP_NAME); apply_theme(app)
+    w=Window(); w.show(); sys.exit(app.exec())
