@@ -3,7 +3,7 @@ from datetime import datetime
 from pathlib import Path
 from PySide6.QtWidgets import *
 from PySide6.QtCore import Qt, QAbstractTableModel, QModelIndex, QItemSelection, QItemSelectionModel, QPointF, QRectF, QPoint, QTimer
-from PySide6.QtGui import QColor, QPen, QBrush, QPainter, QAction, QActionGroup, QPolygonF, QPainterPath
+from PySide6.QtGui import QColor, QPen, QBrush, QPainter, QAction, QActionGroup, QPolygonF, QPainterPath, QShortcut, QKeySequence
 
 def parse(path):
     """Excellon 파서. (holes, warnings) 반환. 해석이 불확실하면 조용히 넘기지 않고 에러."""
@@ -73,18 +73,26 @@ def parse(path):
         if re.match(r'G9[34]\s*[XY]',s): raise ValueError(f'{n}: 영점 설정 {s} 는 지원하지 않음')
         if s in ('G91','ICI,ON','ICI'): raise ValueError(f'{n}: 상대좌표(G91/ICI)는 지원하지 않음')
         if s in ('M71','M72'): unit=1.0 if s=='M71' else 25.4; continue
-        m=re.fullmatch(r'T(\d+)C(\d*\.?\d+)((?:\s*[A-Z][+-]?[\d.]*)*)',s)
+        # ---- 공구: 정의(T#..C#.., 파라미터 순서 무관) / 선택(T#) / 선택+좌표(T#X#Y#) ----
+        m=re.fullmatch(r'T(\d+)((?:\s*[A-Z][+-]?[\d.]*)*)',s)
         if m:
-            if unit is None: raise ValueError(f'{n}: 단위 미지정')
-            d=float(m[2])*unit; t=int(m[1])
-            if t in tools and abs(tools[t]-d)>1e-9: raise ValueError(f'{n}: T{t} 직경 재정의 불일치')
-            tools[t]=d; continue
-        m=re.fullmatch(r'T(\d+)',s)
-        if m:
-            t=int(m[1]); tool=None if t==0 else t
+            t=int(m[1]); params=re.findall(r'([A-Z])([+-]?[\d.]*)',m[2]); keys=[k for k,_ in params]
+            if 'C' in keys:                                              # 공구 정의 (예: T1F200S65C0.0236)
+                if unit is None: raise ValueError(f'{n}: 단위 미지정')
+                if any(k in 'XY' for k in keys): raise ValueError(f'{n}: 공구 정의와 좌표가 한 줄에 있음 — 로드 중단')
+                if keys.count('C')>1: raise ValueError(f'{n}: 직경(C)이 두 번 지정됨')
+                cv=dict(params)['C']
+                if not re.fullmatch(r'\+?(\d+\.?\d*|\.\d+)',cv): raise ValueError(f'{n}: 직경 값 오류 C{cv}')
+                d=float(cv)*unit
+                if d<=0: raise ValueError(f'{n}: T{t} 직경이 0 이하')
+                if t in tools and abs(tools[t]-d)>1e-9: raise ValueError(f'{n}: T{t} 직경 재정의 불일치')
+                tools[t]=d; continue
+            if params and not all(k in 'XY' for k in keys): raise ValueError(f'{n}: 지원하지 않는 공구 명령 {s}')
             if rec is not None: raise ValueError(f'{n}: 패턴 정의 중 공구 변경')
+            tool=None if t==0 else t
             if tool is not None and tool not in tools: raise ValueError(f'{n}: 정의되지 않은 공구 T{t}')
-            continue
+            if not params: continue
+            s=m[2].replace(' ','')                                     # 공구 선택 + 좌표 (예: T01X1.0Y2.0) → 아래 좌표 처리로
         if re.search(r'G8\d',s): raise ValueError(f'{n}: 슬롯/루트(G85 등)는 지원하지 않음 — 변환하면 형상이 바뀌므로 로드 중단')
         if re.fullmatch(r'(?:X[+-]?(?:\d+\.?\d*|\.\d+))?(?:Y[+-]?(?:\d+\.?\d*|\.\d+))?',s):
             if unit is None or tool is None: raise ValueError(f'{n}: 단위 또는 공구 누락')
@@ -159,14 +167,7 @@ class DrillView(QGraphicsView):
         super().mouseReleaseEvent(e)
     def leaveEvent(self,e):
         self.win.clear_hover(); super().leaveEvent(e)
-    def keyPressEvent(self,e):
-        if e.key()==Qt.Key_Escape:
-            w=self.win
-            if w.measuring: w.stop_measure(); return
-            if w.mv: w.cancel_move(); return
-            if w.draw_mode: w.act_draw.setChecked(False); return
-            w.clear_card(); w.clear_hover()
-        super().keyPressEvent(e)
+    # ESC는 Window의 창 전체 단축키(on_escape)에서 처리 — 포커스가 표 등에 있어도 동작
 
 class HoleModel(QAbstractTableModel):
     """홀 목록을 가상 테이블로 표시 (수만 홀에서도 빠르게)."""
@@ -224,7 +225,14 @@ class Window(QMainWindow):
         bar=self.addToolBar('도구')
         for label,fn in (('홀 추가',self.add),('드릴 데이터 저장',self.save),('실행 취소',self.undo)):
             a=QAction(label,self); a.triggered.connect(lambda checked=False,f=fn:f()); bar.addAction(a)
+        self.esc=QShortcut(QKeySequence(Qt.Key_Escape),self); self.esc.setContext(Qt.WindowShortcut); self.esc.activated.connect(self.on_escape)
         self.statusBar().showMessage('검증용 — 실제 CNC 투입 금지'); self.refresh()
+    def on_escape(self):
+        """ESC: 측정 종료 → 이동 취소 → 그리기 종료 → 정보 카드/호버 닫기 (우선순위 순)."""
+        if self.measuring: return self.stop_measure()
+        if self.mv: return self.cancel_move()
+        if self.draw_mode: return self.act_draw.setChecked(False)
+        self.clear_card(); self.clear_hover()
     def wheel(self,e):
         up=e.angleDelta().y()>0; f=1.2 if up else 1/1.2
         pt=self.view.mapToScene(e.position().toPoint())
@@ -233,8 +241,11 @@ class Window(QMainWindow):
         self.arrow_timer.start()               # 확대/축소 후 화살표 간격을 다시 계산 (잠시 멈추면 실행)
     def error(self,e): QMessageBox.warning(self,'확인',str(e))
     # ---- 실행 취소 / 다시 실행: 홀 목록 + 원본 + 파일 경로를 함께 복원 ----
-    def state(self): return ([r[:] for r in self.h],self.original,self.path)
-    def restore(self,s): self.h,self.original,self.path=s
+    # over/warnings는 항상 새 리스트로 교체되므로(제자리 수정 없음) 참조만 저장해도 안전
+    def state(self): return ([r[:] for r in self.h],self.original,self.path,self.over,self.warnings)
+    def restore(self,s):
+        self.h,self.original,self.path,self.over,self.warnings=s
+        self.setWindowTitle(f'{self.TITLE} — {self.path.name}' if self.path else self.TITLE)
     def snap(self):
         self.history.append(self.state()); del self.history[:-self.MAX_HISTORY]; self.future.clear()
     def undo(self):
@@ -251,8 +262,8 @@ class Window(QMainWindow):
         else: rng='데이터 없음'
         summary=f'파일: {self.path.name if self.path else "(없음)"}\n총 홀 수: {n:,}\n공구 종류: {len(tools)}개\n'+rng
         rows=[(f'T{t:02d}',' / '.join(f'{d:.4f}' for d in sorted(e[1])),f'{e[0]:,}') for t,e in sorted(tools.items())]
-        iss=self.issues()
-        issue_text=(f'문제 {len(iss):,}건\n'+'\n'.join(iss[:100])) if iss else '문제 없음 (중복 좌표 / 비정상 값 / 공구 직경 불일치 검사 통과)\n※ 외곽·장비 적합성은 검사하지 않음'
+        errs,warns=self.split_issues(self.issue_items())
+        issue_text=(f'오류 {len(errs):,}건 (저장 차단) / 경고 {len(warns):,}건 (확인 후 저장 가능)\n'+'\n'.join((errs+warns)[:100])) if errs or warns else '문제 없음 (중복 좌표 / 비정상 값 / 공구 직경 불일치 검사 통과)\n※ 외곽·장비 적합성은 검사하지 않음'
         pairs=self.find_overlaps() if len(self.h)<=150000 else None
         if pairs is not None: issue_text+=f'\n\n[중첩 홀] {len(pairs):,}쌍 (중심 거리 < 반지름 합)'+(''.join(f'\n  #{i+1} ↔ #{j+1}' for i,j in pairs[:20])+('\n  ...' if len(pairs)>20 else '') if pairs else ' — 없음')+'\n※ 보기 > 중첩 홀 빨간색 강조로 도면에서 확인'
         notes='\n'.join(self.warnings) if self.warnings else '파서 경고 없음'
@@ -285,7 +296,7 @@ class Window(QMainWindow):
         if p: self.overlay_path(p)
     def overlay_path(self,p):
         try:
-            h,w=parse(p); k=len(self.over); self.over=self.over+[{'name':Path(p).name,'holes':h,'color':self.LAYER_COLORS[k%len(self.LAYER_COLORS)]}]; self.warnings=self.warnings+[f'[겹쳐보기 {k+1}] '+x for x in w]; self.refresh(); self.fit(); self.show_info()
+            h,w=parse(p); self.snap(); k=len(self.over); self.over=self.over+[{'name':Path(p).name,'holes':h,'color':self.LAYER_COLORS[k%len(self.LAYER_COLORS)]}]; self.warnings=self.warnings+[f'[겹쳐보기 {k+1}] '+x for x in w]; self.refresh(); self.fit(); self.show_info()
         except Exception as e: self.error(e)
     # ---- 파일 드래그 앤 드롭 ----
     def dragEnterEvent(self,e):
@@ -305,7 +316,7 @@ class Window(QMainWindow):
         elif shift: self.overlay_path(str(pp))
         else: self.load_path(str(pp))
         if len(paths)>1: self.statusBar().showMessage(f'파일 {len(paths)}개 중 첫 번째({pp.name})만 열었습니다')
-    def new(self): self.snap(); self.h=[]; self.original=[]; self.path=None; self.over=[]; self.warnings=[]; self.refresh()
+    def new(self): self.snap(); self.h=[]; self.original=[]; self.path=None; self.over=[]; self.warnings=[]; self.setWindowTitle(self.TITLE); self.refresh()
     def import_csv(self):
         p,_=QFileDialog.getOpenFileName(self,'CSV','','CSV (*.csv)')
         if p: self.import_csv_path(p)
@@ -325,7 +336,9 @@ class Window(QMainWindow):
         pen=QPen(edge); pen.setCosmetic(True); pen.setWidthF(w); return pen,QBrush(fill)
     def set_style(self,mode): self.style_mode=mode; self.refresh()
     def set_overlap(self,on): self.show_overlap=bool(on); self.refresh()
-    def clear_layers(self): self.over=[]; self.refresh()
+    def clear_layers(self):
+        if not self.over: return
+        self.snap(); self.over=[]; self.refresh()
     def find_overlaps(self):
         """중심 거리 < 반지름 합인 홀 쌍 [(i,j)]. 격자 해시로 계산."""
         hs=self.h
@@ -806,18 +819,27 @@ class Window(QMainWindow):
         self.ring_at(a[0],-a[1],self.m_final); self.ring_at(b[0],-b[1],self.m_final)
         self.text_at(f'#{r[0]+1} → #{r[1]+1}\n거리 {dist:.4f} mm\nΔX {dx:.4f}  ΔY {dy:.4f}',QPointF((a[0]+b[0])/2,-(a[1]+b[1])/2),self.m_final)
         self.statusBar().showMessage(f'#{r[0]+1} → #{r[1]+1} | 중심 거리 {dist:.6f} mm | ΔX {dx:.6f} | ΔY {dy:.6f}')
-    def issues(self):
+    DIA_TOL=1e-6   # 같은 공구의 직경 비교 허용 오차 (mm)
+    def issue_items(self):
+        """[(등급, 메시지)]. 'err'=저장 차단(비정상 값, 동일 공구 직경 불일치), 'warn'=확인 후 저장 가능(중복 좌표)."""
         seen=set(); tools={}; out=[]
         for i,(x,y,d,t) in enumerate(self.h,1):
-            if not all(math.isfinite(v) for v in (x,y,d)) or d<=0 or t<=0: out.append(f'{i}: 비정상 값'); continue
+            if not all(math.isfinite(v) for v in (x,y,d)) or d<=0 or t<=0: out.append(('err',f'{i}: 비정상 값')); continue
             k=(round(x,4),round(y,4))
-            if k in seen: out.append(f'{i}: 중복 좌표')
+            if k in seen: out.append(('warn',f'{i}: 중복 좌표'))
             seen.add(k)
-            if t in tools and tools[t]!=d: out.append(f'{i}: 동일 공구 직경 불일치')
-            tools[t]=d
+            if t in tools and abs(tools[t]-d)>self.DIA_TOL: out.append(('err',f'{i}: 동일 공구 직경 불일치'))
+            else: tools.setdefault(t,d)
         return out
+    def issues(self): return [m for _,m in self.issue_items()]
+    @staticmethod
+    def split_issues(items): return [m for l,m in items if l=='err'],[m for l,m in items if l=='warn']
     def check(self):
-        o=self.issues(); self.error(f'문제 {len(o):,}건\n'+'\n'.join(o[:100]) if o else '기본 검사 통과 (외곽/장비 적합성 미검증)')
+        errs,warns=self.split_issues(self.issue_items())
+        if not errs and not warns: return self.error('기본 검사 통과 (외곽/장비 적합성 미검증)')
+        txt=f'오류 {len(errs):,}건 (저장 차단)\n'+'\n'.join(errs[:50])
+        txt+=f'\n\n경고 {len(warns):,}건 (확인 후 저장 가능)\n'+'\n'.join(warns[:50])
+        self.error(txt)
     def compare(self): self.error(f'원본 {len(self.original):,}홀 / 현재 {len(self.h):,}홀\n순서 포함 완전 일치: {self.original==self.h}')
     def sort(self): self.snap(); self.h.sort(key=lambda h:h[3]); self.refresh()
     def png(self):
@@ -828,8 +850,11 @@ class Window(QMainWindow):
         return str(folder/f'{stem}_{datetime.now():%Y%m%d_%H%M%S}{ext}')
     def check_before_save(self):
         if not self.h: self.error('저장할 홀이 없습니다'); return False
-        iss=self.issues()
-        if iss: self.error(f'오류 {len(iss):,}건을 먼저 수정하세요 (분석 > 오류 검사)\n'+'\n'.join(iss[:5])); return False
+        errs,warns=self.split_issues(self.issue_items())
+        if errs: self.error(f'오류 {len(errs):,}건을 먼저 수정하세요 (분석 > 오류 검사)\n'+'\n'.join(errs[:5])); return False
+        if warns:
+            msg=f'경고 {len(warns):,}건이 있습니다 (분석 > 오류 검사)\n'+'\n'.join(warns[:5])+('\n...' if len(warns)>5 else '')+'\n\n경고를 그대로 둔 채 저장할까요?'
+            if QMessageBox.question(self,'저장 전 확인',msg)!=QMessageBox.Yes: return False
         return True
     def save(self):
         if not self.check_before_save(): return
