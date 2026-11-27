@@ -231,7 +231,7 @@ def arrow_positions(segs,scale,spacing_px=20.0,budget=6000):
     return out
 
 class DrillView(QGraphicsView):
-    def __init__(self,scene,win): super().__init__(scene); self.win=win; self._pan=None
+    def __init__(self,scene,win): super().__init__(scene); self.win=win; self._pan=None; self._erase0=None
     def wheelEvent(self,e): self.win.wheel(e)
     def dragEnterEvent(self,e): self.win.dragEnterEvent(e)
     def dragMoveEvent(self,e): self.win.dragMoveEvent(e)
@@ -254,6 +254,7 @@ class DrillView(QGraphicsView):
             if w.measuring and self.dragMode()!=QGraphicsView.ScrollHandDrag: w.measure_click(e); return
             if w.draw_mode: w.draw_click(e); return
             if w.move_mode and w.move_start(e): return
+            if w.erase_mode: self._erase0=e.position(); w.clear_card(); w.clear_hover(); return super().mousePressEvent(e)   # 고무줄 범위 시작
         super().mousePressEvent(e)
         if b==Qt.LeftButton: w.hole_click(e)
     def mouseReleaseEvent(self,e):
@@ -262,6 +263,9 @@ class DrillView(QGraphicsView):
             self._pan=None; self.win.restore_cursor(); return
         if self.win.mv and b==Qt.LeftButton: self.win.move_end(e); return
         super().mouseReleaseEvent(e)
+        if b==Qt.LeftButton and self._erase0 is not None:
+            p0=self._erase0; self._erase0=None
+            if self.win.erase_mode: self.win.erase_rect(p0,e.position())
     def leaveEvent(self,e):
         self.win.clear_hover(); super().leaveEvent(e)
     # ESC는 Window의 창 전체 단축키(on_escape)에서 처리 — 포커스가 표 등에 있어도 동작
@@ -287,7 +291,7 @@ class Window(QMainWindow):
     MAX_HISTORY=20
     def __init__(self):
         super().__init__(); self.setWindowTitle('PCB DRILL MASTER | 검증용 프로토타입'); self.resize(1250,780)
-        self.h=[]; self.original=[]; self.history=[]; self.future=[]; self.path=None; self.over=[]; self.items=[]; self.warnings=[]; self.ov_items=[]; self.auto_mode='off'; self.measuring=False; self.m_a=None; self.m_tmp=[]; self.m_final=[]; self.style_mode='base'; self.show_overlap=False; self.h_tmp=[]; self.card_items=[]; self.arrow_segs=[]; self.arrow_heads=[]; self.draw_added=0; self.tool_count={}; self.tool_dia={}; self.tool_items={}; self.hl_tool=None; self.hot=set(); self.move_mode=False; self.draw_mode=False; self.mv=None; self.draw_cfg={'tool':1,'dia':0.3,'snap':0.0}
+        self.h=[]; self.original=[]; self.history=[]; self.future=[]; self.path=None; self.over=[]; self.items=[]; self.warnings=[]; self.ov_items=[]; self.auto_mode='off'; self.measuring=False; self.m_a=None; self.m_tmp=[]; self.m_final=[]; self.style_mode='base'; self.show_overlap=False; self.h_tmp=[]; self.card_items=[]; self.arrow_segs=[]; self.arrow_heads=[]; self.draw_added=0; self.tool_count={}; self.tool_dia={}; self.tool_items={}; self.hl_tools=set(); self.hot=set(); self.move_mode=False; self.draw_mode=False; self.erase_mode=False; self.mv=None; self.draw_cfg={'tool':1,'dia':0.3,'snap':0.0}
         self.sel=[]; self._ovl=None; self.slots=[]; self.slot_count={}   # slots: [x1,y1,x2,y2,직경,tool] (G85)
         self.scene=QGraphicsScene(self); self.setAcceptDrops(True); self.view=DrillView(self.scene,self); self.view.setAcceptDrops(True); self.view.viewport().setAcceptDrops(True); self.view.viewport().setMouseTracking(True); self.view.setRenderHint(QPainter.Antialiasing)
         self.view.setDragMode(QGraphicsView.RubberBandDrag); self.view.setBackgroundBrush(QColor('#101b2b'))
@@ -295,12 +299,16 @@ class Window(QMainWindow):
         self.model=HoleModel(self); self.table=QTableView(); self.table.setModel(self.model)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows); self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.selectionModel().selectionChanged.connect(self.select_table); self.scene.selectionChanged.connect(self.select_scene)
-        self.info=QListWidget(); self.info.itemClicked.connect(self.on_tool_click); split=QSplitter(); split.addWidget(self.info); split.addWidget(self.view); split.addWidget(self.table); split.setSizes([190,1100,350]); self.setCentralWidget(split); self.table.setVisible(False)
+        self.info=QListWidget(); self.info.itemChanged.connect(self.on_tool_check)
+        left=QWidget(); lv=QVBoxLayout(left); lv.setContentsMargins(0,0,0,0); lv.addWidget(self.info)
+        bdel=QPushButton('체크한 T코드 삭제'); bdel.clicked.connect(self.delete_checked_tools); lv.addWidget(bdel)
+        bclr=QPushButton('체크 모두 해제'); bclr.clicked.connect(self.clear_tool_checks); lv.addWidget(bclr)
+        split=QSplitter(); split.addWidget(left); split.addWidget(self.view); split.addWidget(self.table); split.setSizes([190,1100,350]); self.setCentralWidget(split); self.table.setVisible(False)
         menus=[('파일',[('열기',self.load),('겹쳐 보기',self.overlay),('겹쳐 보기 모두 지우기',self.clear_layers),('CSV 가져오기',self.import_csv),('새 데이터',self.new),('드릴 데이터 저장 (다운로드)',self.save),('CSV로 저장',self.save_csv),('PNG 저장',self.png)]),
                ('편집',[('홀 추가 (직경 지정 → 클릭)',self.add),('좌표로 홀 추가...',self.add_by_coord),('선택 홀 수정',self.edit),('삭제',self.delete),('복제',self.duplicate),('실행 취소',self.undo),('다시 실행',self.redo),('미러...',self.mirror_dialog),('홀 그리기 설정...',self.draw_settings)]),
                ('보기',[('전체 맞춤',self.fit),('이동 모드',lambda:self.view.setDragMode(QGraphicsView.ScrollHandDrag)),('선택 모드',lambda:self.view.setDragMode(QGraphicsView.RubberBandDrag)),('순서 화살표 표시',self.show_order),('직경별 전체 순서 화살표',self.show_diameter),('화살표 지우기',self.clear_overlay)]),
                ('측정',[('두 홀 거리 측정 (클릭)',self.start_measure),('거리 측정 종료 (ESC)',self.stop_measure),('선택한 두 홀 거리',self.measure_selected),('측정 표시 지우기',self.clear_measure)]),
-               ('분석',[('종합 정보',self.show_info),('오류 검사',self.check),('원본 비교',self.compare),('공구별 정렬',self.sort),('앞뒤 5홀 화살표',self.neighbors)])]
+               ('분석',[('종합 정보',self.show_info),('오류 검사',self.check),('원본 비교',self.compare),('공구별 정렬',self.sort)])]
         view_menu=edit_menu=file_menu=None
         for name,actions in menus:
             menu=self.menuBar().addMenu(name)
@@ -318,6 +326,9 @@ class Window(QMainWindow):
                 a.triggered.connect(lambda checked=False,at=attr,m=mode:self.set_read_mode(at,m)); g.addAction(a); sub.addAction(a)
         edit_menu.addSeparator()
         self.act_draw=QAction('홀 그리기 모드 (클릭으로 홀 추가)',self); self.act_draw.setCheckable(True); self.act_draw.toggled.connect(self.set_draw_mode); edit_menu.addAction(self.act_draw)
+        self.act_erase=QAction('범위 드래그 삭제 모드 (드래그한 범위의 홀 삭제)',self); self.act_erase.setCheckable(True); self.act_erase.toggled.connect(self.set_erase_mode); edit_menu.addAction(self.act_erase)
+        a=QAction('체크한 T코드 삭제',self); a.triggered.connect(lambda checked=False:self.delete_checked_tools()); edit_menu.addAction(a)
+        self.del_key=QShortcut(QKeySequence(Qt.Key_Delete),self); self.del_key.activated.connect(self.delete)   # Delete 키: 선택한 홀 삭제
         self.act_move=QAction('홀 드래그 이동 모드',self); self.act_move.setCheckable(True); self.act_move.toggled.connect(self.set_move_mode); edit_menu.addAction(self.act_move)
         view_menu.addSeparator(); grp=QActionGroup(self); grp.setExclusive(True)
         for label,mode in (('자동 표시 끄기','off'),('선택 시 앞뒤 5홀 자동 표시','nb'),('선택 시 같은 직경 전체 순서 자동 표시','dia')):
@@ -333,6 +344,7 @@ class Window(QMainWindow):
         bar=self.addToolBar('도구')
         for label,fn in (('홀 추가',self.add),('드릴 데이터 저장',self.save),('실행 취소',self.undo)):
             a=QAction(label,self); a.triggered.connect(lambda checked=False,f=fn:f()); bar.addAction(a)
+        bar.addAction(self.act_erase); self.act_erase.setIconText('범위 삭제')
         self.esc=QShortcut(QKeySequence(Qt.Key_Escape),self); self.esc.setContext(Qt.WindowShortcut); self.esc.activated.connect(self.on_escape)
         self.statusBar().showMessage('검증용 — 실제 CNC 투입 금지'); self.refresh()
     def on_escape(self):
@@ -340,6 +352,7 @@ class Window(QMainWindow):
         if self.measuring: return self.stop_measure()
         if self.mv: return self.cancel_move()
         if self.draw_mode: return self.act_draw.setChecked(False)
+        if self.erase_mode: return self.act_erase.setChecked(False)
         self.clear_card(); self.clear_hover()
     def wheel(self,e):
         """휠 확대/축소: 커서가 가리킨 곳을 항상 화면 중앙으로 이동 (도면 가장자리·축소 상태에서도).
@@ -503,12 +516,12 @@ class Window(QMainWindow):
                 if B: cmp(A,B)
         out.sort(); return out
     def tool_style(self,t,hot=False):
-        if t==self.hl_tool: c=QColor(self.HL_COLOR)
+        if t in self.hl_tools: c=QColor(self.HL_COLOR)
         elif self.over: c=QColor(self.BASE_COLOR)
         else: c=QColor.fromHsv((t*67)%360,190,240)
         return self.make_style(c,hot=hot)
     def fill_legend(self):
-        self.info.clear(); layers=self.over
+        self.info.blockSignals(True); self.info.clear(); layers=self.over
         if layers:
             self.info.addItem('── 겹쳐 보기 ──')
             it=QListWidgetItem(f'● 기준: {self.path.name if self.path else "현재 데이터"} ({len(self.h):,}홀)'); it.setForeground(QBrush(QColor(self.BASE_COLOR))); self.info.addItem(it)
@@ -517,27 +530,44 @@ class Window(QMainWindow):
             self.info.addItem('※ 채움=기준, 링=겹침 파일 (기본 표시)'); self.info.addItem('── 공구별 ──')
         for t in sorted(set(self.tool_count)|set(self.slot_count)):
             n=self.tool_count.get(t,0); k=self.slot_count.get(t,0)
-            it=QListWidgetItem(f'T{t:02d}  Ø{self.tool_dia.get(t,0):.4f} : {n:,} 홀'+(f' + 슬롯 {k:,}' if k else '')); it.setData(Qt.UserRole,t); self.info.addItem(it)
-            if t==self.hl_tool: self.info.setCurrentItem(it)
-        if self.tool_count: self.info.addItem('※ Tool 클릭 → 해당 직경 흰색 강조 (다시 클릭하면 해제)')
-    def on_tool_click(self,item):
+            it=QListWidgetItem(f'T{t:02d}  Ø{self.tool_dia.get(t,0):.4f} : {n:,} 홀'+(f' + 슬롯 {k:,}' if k else '')); it.setData(Qt.UserRole,t)
+            it.setFlags(it.flags()|Qt.ItemIsUserCheckable); it.setCheckState(Qt.Checked if t in self.hl_tools else Qt.Unchecked); self.info.addItem(it)
+        if self.tool_count or self.slot_count: self.info.addItem('※ 체크 → 흰색 강조 (여러 개 가능)\n※ [체크한 T코드 삭제]로 해당 홀 삭제')
+        self.info.blockSignals(False)
+    def on_tool_check(self,item):
         t=item.data(Qt.UserRole)
-        if t is not None: self.set_tool_highlight(int(t))
+        if t is not None: self.set_tool_checked(int(t),item.checkState()==Qt.Checked)
+    def restyle_tool(self,t):
+        pen,brush=self.tool_style(t)
+        for i,it in self.tool_items.get(t,[]):
+            if i not in self.hot: it.setPen(pen); it.setBrush(brush)
+    def set_tool_checked(self,t,on):
+        if on==(t in self.hl_tools): return
+        (self.hl_tools.add if on else self.hl_tools.discard)(t); self.bulk(); self.restyle_tool(t)
+        if self.hl_tools:
+            ts=sorted(self.hl_tools); n=sum(self.tool_count.get(x,0) for x in ts); k=sum(self.slot_count.get(x,0) for x in ts)
+            self.statusBar().showMessage('체크(흰색): '+', '.join(f'T{x:02d}' for x in ts)+f' | {n:,}홀'+(f' + 슬롯 {k:,}' if k else '')+' | [체크한 T코드 삭제]로 삭제 가능')
+        else: self.statusBar().showMessage('T코드 체크 해제')
+    def set_tool_highlight(self,t): self.set_tool_checked(t,t not in self.hl_tools); self.fill_legend()   # 토글 (이전 API 호환)
+    def clear_tool_checks(self):
+        old=set(self.hl_tools); self.hl_tools.clear(); self.bulk()
+        for t in old: self.restyle_tool(t)
+        self.fill_legend(); self.statusBar().showMessage('T코드 체크 모두 해제')
+    def delete_checked_tools(self):
+        ts=sorted(self.hl_tools)
+        if not ts: return self.error('삭제할 T코드를 왼쪽 목록에서 체크하세요')
+        n=sum(1 for h in self.h if h[3] in self.hl_tools); k=sum(1 for r in self.slots if r[5] in self.hl_tools)
+        msg=', '.join(f'T{t:02d}' for t in ts)+f' 의 홀 {n:,}개'+(f'와 슬롯 {k:,}개' if k else '')+'를 삭제할까요?\n(실행 취소로 되돌릴 수 있음)'
+        if QMessageBox.question(self,'T코드 삭제',msg)!=QMessageBox.Yes: return
+        self.snap(); keep=self.hl_tools
+        self.h=[h for h in self.h if h[3] not in keep]; self.slots=[r for r in self.slots if r[5] not in keep]; self.hl_tools=set()
+        self.refresh(); self.statusBar().showMessage(f'{", ".join(f"T{t:02d}" for t in ts)} 삭제: 홀 {n:,}개'+(f', 슬롯 {k:,}개' if k else '')+' | 실행 취소 가능')
     # ---- 대량 갱신: 항목마다 화면 영역을 계산하지 않도록 잠시 전체 화면 갱신 모드로 (약 10배 빠름) ----
     def bulk(self):
         v=self.view
         if v.viewportUpdateMode()!=QGraphicsView.FullViewportUpdate:
             v.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
             QTimer.singleShot(0,lambda: v.setViewportUpdateMode(QGraphicsView.MinimalViewportUpdate))   # 대기 중인 갱신 처리 후 복귀
-    def set_tool_highlight(self,t):
-        old=self.hl_tool; self.hl_tool=None if old==t else t; self.bulk()
-        for tt in (old,self.hl_tool):
-            if tt is None: continue
-            pen,brush=self.tool_style(tt)
-            for i,it in self.tool_items.get(tt,[]):
-                if i not in self.hot: it.setPen(pen); it.setBrush(brush)
-        if self.hl_tool is None: self.info.clearSelection(); self.statusBar().showMessage('Tool 강조 해제')
-        else: self.statusBar().showMessage(f'T{t:02d} Ø{self.tool_dia.get(t,0):.4f} mm 강조: {self.tool_count.get(t,0):,}홀 (다시 클릭하면 해제)')
     def data_rect(self):
         """홀 데이터(기준+겹쳐 보기)의 범위를 씬 좌표로 계산 (itemsBoundingRect보다 빠르고 화살표/라벨 영향 없음)."""
         hs=[self.h]+[L['holes'] for L in self.over]; x0=y0=math.inf; x1=y1=-math.inf
@@ -572,7 +602,7 @@ class Window(QMainWindow):
         sm=self.table.selectionModel(); sm.blockSignals(True); self.view.setUpdatesEnabled(False)
         self._ovl=None; self.sel=[]; self.new_scene(); self.scene.blockSignals(True)
         self.items=[]; self.ov_items=[]; self.m_tmp=[]; self.m_final=[]; self.m_a=None; self.h_tmp=[]; self.card_items=[]; self.mv=None; self.arrow_heads=[]; self.arrow_segs=[]; self.tool_items={}; counts={}; diam={}; styles={}
-        if self.hl_tool is not None and not any(h[3]==self.hl_tool for h in self.h): self.hl_tool=None
+        self.hl_tools&={h[3] for h in self.h}|{r[5] for r in self.slots}       # 없어진 T코드는 체크 해제
         layers=self.over
         hot=set(i for pr in self.overlaps() for i in pr) if self.show_overlap else set(); self.hot=hot
         add=self.scene.addEllipse; sel_flag=QGraphicsItem.ItemIsSelectable; items=self.items; titems=self.tool_items
@@ -761,10 +791,6 @@ class Window(QMainWindow):
         self.statusBar().showMessage(f'#{r+1} 선택 | {before} (주황) | {after} (하늘색)')
         self.build_arrows()
         if zoom: self.fit_points(idx)
-    def neighbors(self):
-        r=self.rows()
-        if not r: return self.error('홀을 먼저 선택하세요 (표 또는 도면에서 클릭)')
-        self.draw_neighbors(r[0],zoom=True)
     def show_order(self):
         n=len(self.h)
         if not n: return self.error('표시할 홀이 없습니다')
@@ -868,21 +894,47 @@ class Window(QMainWindow):
     # ---- 모드 전환 / 커서 ----
     def restore_cursor(self):
         vp=self.view.viewport()
-        if self.measuring or self.draw_mode: vp.setCursor(Qt.CrossCursor)
+        if self.measuring or self.draw_mode or self.erase_mode: vp.setCursor(Qt.CrossCursor)
         elif self.move_mode: vp.setCursor(Qt.SizeAllCursor)
         else: vp.unsetCursor()
     def set_move_mode(self,on):
         self.move_mode=bool(on)
         if on:
             if self.draw_mode: self.act_draw.setChecked(False)
+            if self.erase_mode: self.act_erase.setChecked(False)
             if self.measuring: self.stop_measure()
             self.statusBar().showMessage('홀 이동 모드: 홀을 드래그하면 선택한 홀 전체가 이동 (ESC: 취소, 실행 취소 가능) | 화면 이동은 오른쪽 버튼 드래그')
         else: self.cancel_move()
         self.restore_cursor()
+    def set_erase_mode(self,on):
+        self.erase_mode=bool(on)
+        if on:
+            if self.move_mode: self.act_move.setChecked(False)
+            if self.draw_mode: self.act_draw.setChecked(False)
+            if self.measuring: self.stop_measure()
+            self.view.setDragMode(QGraphicsView.RubberBandDrag)
+            self.statusBar().showMessage('범위 삭제 모드: 왼쪽 버튼으로 드래그하면 범위 안(중심 기준)의 홀을 삭제 (확인 후, 실행 취소 가능) | ESC: 종료 | 화면 이동: 오른쪽 드래그')
+        else: self.statusBar().showMessage('범위 삭제 모드 종료')
+        self.restore_cursor()
+    def erase_rect(self,p0,p1):
+        """화면 좌표 p0~p1 사각형 안에 중심이 있는 홀(슬롯은 양 끝점이 모두 안에 있을 때)을 삭제."""
+        if math.hypot(p1.x()-p0.x(),p1.y()-p0.y())<4: return self.statusBar().showMessage('범위 삭제: 드래그해서 범위를 지정하세요')
+        a=self.view.mapToScene(p0.toPoint()); b=self.view.mapToScene(p1.toPoint())
+        x0,x1=sorted((a.x(),b.x())); y0,y1=sorted((-a.y(),-b.y()))           # 씬 Y 반전 → 데이터 좌표
+        inside=lambda x,y: x0<=x<=x1 and y0<=y<=y1
+        hi={i for i,h in enumerate(self.h) if inside(h[0],h[1])}
+        si={k for k,r in enumerate(self.slots) if inside(r[0],r[1]) and inside(r[2],r[3])}
+        self.scene.clearSelection()
+        if not hi and not si: return self.statusBar().showMessage('범위 안에 홀이 없습니다')
+        if QMessageBox.question(self,'범위 삭제',f'드래그한 범위의 홀 {len(hi):,}개'+(f'와 슬롯 {len(si):,}개' if si else '')+'를 삭제할까요?\n(실행 취소로 되돌릴 수 있음)')!=QMessageBox.Yes:
+            return self.statusBar().showMessage('범위 삭제 취소')
+        self.snap(); self.h=[h for i,h in enumerate(self.h) if i not in hi]; self.slots=[r for k,r in enumerate(self.slots) if k not in si]
+        self.refresh(); self.statusBar().showMessage(f'범위 삭제: 홀 {len(hi):,}개'+(f', 슬롯 {len(si):,}개' if si else '')+f' | 남은 홀 {len(self.h):,} | 실행 취소 가능 | ESC: 모드 종료')
     def set_draw_mode(self,on):
         self.draw_mode=bool(on)
         if on:
             if self.move_mode: self.act_move.setChecked(False)
+            if self.erase_mode: self.act_erase.setChecked(False)
             if self.measuring: self.stop_measure()
             if not self.h: self.view.resetTransform(); self.view.scale(6,6); self.view.centerOn(0,0)
             self.draw_added=0; c=self.draw_cfg; self.statusBar().showMessage(f'홀 그리기: 클릭하면 T{c["tool"]:02d} Ø{c["dia"]:.4f} 홀 추가 | ESC: 종료 | 설정: 편집 > 홀 그리기 설정 | 확대/축소: 휠, 이동: 오른쪽 드래그')
@@ -983,6 +1035,7 @@ class Window(QMainWindow):
         if not self.h: return self.error('측정할 홀이 없습니다')
         if self.move_mode: self.act_move.setChecked(False)
         if self.draw_mode: self.act_draw.setChecked(False)
+        if self.erase_mode: self.act_erase.setChecked(False)
         self.clear_measure(); self.measuring=True; self.m_a=None
         self.view.setDragMode(QGraphicsView.NoDrag); self.view.viewport().setCursor(Qt.CrossCursor); self.view.viewport().setMouseTracking(True)
         self.statusBar().showMessage('거리 측정: 첫 번째 홀을 클릭하세요 (ESC: 종료)')
