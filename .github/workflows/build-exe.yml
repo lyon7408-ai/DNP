@@ -1,6 +1,6 @@
 # GitHub에 올리면 Windows 서버에서 EXE를 자동으로 빌드합니다.
 # 결과:
-#  - Releases 의 "latest" → PCB_DRILL_MASTER_실행파일.exe (로그인 없이 바로 다운로드, main 브랜치만)
+#  - Releases 의 "latest" → PCB_DRILL_MASTER_win64.zip (안에 PCB_DRILL_MASTER_실행파일.exe, 로그인 없이 다운로드, main 브랜치만)
 #  - Actions 탭 → 실행 기록 → Artifacts 의 PCB_DRILL_MASTER_실행파일 (zip 안에 .exe)
 name: Build Windows EXE
 on:
@@ -43,5 +43,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # GitHub Release는 첨부 파일명의 한글을 지우므로, 한글 이름의 EXE를 영문 이름 ZIP에 담아 올림
+          Compress-Archive -Path (Join-Path dist $env:EXE_NAME) -DestinationPath dist\PCB_DRILL_MASTER_win64.zip -Force
           gh release delete latest --yes --cleanup-tag 2>$null; $global:LASTEXITCODE = 0
-          gh release create latest (Join-Path dist $env:EXE_NAME) --target $env:GITHUB_SHA --title "PCB DRILL MASTER (최신 빌드)" --notes "커밋 $env:GITHUB_SHA 에서 자동 빌드된 Windows 실행 파일입니다. 검증용 프로토타입 — 실제 CNC 투입 금지."
+          gh release create latest dist\PCB_DRILL_MASTER_win64.zip --target $env:GITHUB_SHA --title "PCB DRILL MASTER (최신 빌드)" --notes "커밋 $env:GITHUB_SHA 에서 자동 빌드된 Windows 실행 파일입니다. 검증용 프로토타입 — 실제 CNC 투입 금지."
