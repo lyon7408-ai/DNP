@@ -382,12 +382,10 @@ QListWidget::indicator:checked, QCheckBox::indicator:checked, QMenu::indicator:n
 class DrillView(QGraphicsView):
     def __init__(self,scene,win): super().__init__(scene); self.win=win; self._pan=None; self._erase0=None
     def wheelEvent(self,e): self.win.wheel(e)
-    CANVAS=QColor('#0f141b'); AXIS=QColor('#2c4a68')
+    CANVAS=QColor('#0f141b')
     def drawBackground(self,p,rect):
-        """배경: 단색 + 원점(0,0) 축만 표시 (격자 없음)."""
+        """배경: 단색만 (격자·원점 축 없음)."""
         p.fillRect(rect,self.CANVAS)
-        pen=QPen(self.AXIS); pen.setCosmetic(True); pen.setWidth(1); p.setPen(pen)
-        p.drawLine(QLineF(rect.left(),0,rect.right(),0)); p.drawLine(QLineF(0,rect.top(),0,rect.bottom()))
     def dragEnterEvent(self,e): self.win.dragEnterEvent(e)
     def dragMoveEvent(self,e): self.win.dragMoveEvent(e)
     def dropEvent(self,e): self.win.dropEvent(e)
