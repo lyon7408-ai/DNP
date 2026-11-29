@@ -382,20 +382,10 @@ QListWidget::indicator:checked, QCheckBox::indicator:checked, QMenu::indicator:n
 class DrillView(QGraphicsView):
     def __init__(self,scene,win): super().__init__(scene); self.win=win; self._pan=None; self._erase0=None
     def wheelEvent(self,e): self.win.wheel(e)
-    CANVAS=QColor('#0f141b'); GRID_MINOR=QColor('#161d27'); GRID_MAJOR=QColor('#1f2935'); AXIS=QColor('#2c4a68')
+    CANVAS=QColor('#0f141b'); AXIS=QColor('#2c4a68')
     def drawBackground(self,p,rect):
-        """CAM 스타일 배경: 확대 배율에 맞춰 1-10-100 단위 격자(화면에서 최소 12px 간격) + 원점 축."""
+        """배경: 단색 + 원점(0,0) 축만 표시 (격자 없음)."""
         p.fillRect(rect,self.CANVAS)
-        sc=abs(self.transform().m11()) or 1.0; step=10.0**math.floor(math.log10(max(12.0/sc,1e-6)))
-        if step*sc<12: step*=10
-        if (rect.width()/step)>600 or (rect.height()/step)>600: return
-        for k,(st,col) in enumerate(((step,self.GRID_MINOR),(step*10,self.GRID_MAJOR))):
-            pen=QPen(col); pen.setCosmetic(True); pen.setWidth(1); p.setPen(pen); lines=[]
-            x=math.floor(rect.left()/st)*st
-            while x<=rect.right(): lines.append(QLineF(x,rect.top(),x,rect.bottom())); x+=st
-            y=math.floor(rect.top()/st)*st
-            while y<=rect.bottom(): lines.append(QLineF(rect.left(),y,rect.right(),y)); y+=st
-            p.drawLines(lines)
         pen=QPen(self.AXIS); pen.setCosmetic(True); pen.setWidth(1); p.setPen(pen)
         p.drawLine(QLineF(rect.left(),0,rect.right(),0)); p.drawLine(QLineF(0,rect.top(),0,rect.bottom()))
     def dragEnterEvent(self,e): self.win.dragEnterEvent(e)
