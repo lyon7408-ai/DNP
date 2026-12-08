@@ -268,7 +268,7 @@ def arrow_positions(segs,scale,spacing_px=20.0,budget=6000):
     return out
 
 # ======================= 화면 테마 / 아이콘 =======================
-APP_NAME='PCB DRILL MASTER'; APP_VERSION='2.15'
+APP_NAME='PCB DRILL MASTER'; APP_VERSION='2.16'
 ACCENT='#2f9bff'; BG='#1b1f27'; PANEL='#232833'; PANEL2='#2b313d'; LINE='#3a4150'; TEXT='#d8dee9'; MUTED='#8b95a7'
 QSS=f"""
 * {{ font-family: "Malgun Gothic","Segoe UI","Noto Sans CJK KR",sans-serif; font-size: 9pt; color: {TEXT}; }}
@@ -525,6 +525,7 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__(); self.setWindowTitle(self.TITLE); self.resize(1360,860)
         self.h=[]; self.original=[]; self.history=[]; self.future=[]; self.path=None; self.over=[]; self.items=[]; self.warnings=[]; self.ov_items=[]; self.auto_mode='off'; self.measuring=False; self.m_a=None; self.m_tmp=[]; self.m_final=[]; self.style_mode='base'; self.show_overlap=False; self.h_tmp=[]; self.card_items=[]; self.arrow_segs=[]; self.arrow_heads=[]; self.draw_added=0; self.tool_count={}; self.tool_dia={}; self.tool_items={}; self.hl_tools=set(); self.hot=set(); self.move_mode=False; self.draw_mode=False; self.erase_mode=False; self.mv=None; self.draw_cfg={'tool':1,'dia':0.3,'snap':0.0}
+        self.draw_insert=None
         self.sel=[]; self._ovl=None; self.slots=[]; self.slot_count={}   # slots: [x1,y1,x2,y2,직경,tool] (G85)
         self.scene=QGraphicsScene(self); self.setAcceptDrops(True); self.view=DrillView(self.scene,self); self.view.setAcceptDrops(True); self.view.viewport().setAcceptDrops(True); self.view.viewport().setMouseTracking(True); self.view.setRenderHint(QPainter.Antialiasing)
         self.view.setDragMode(QGraphicsView.RubberBandDrag); self.view.setFrameShape(QFrame.NoFrame)
@@ -1022,15 +1023,55 @@ class Window(QMainWindow):
         t=1
         while t in self.tool_dia: t+=1
         return t
+    def used_tools(self): return {h[3]:h[2] for h in self.h}|{r[5]:r[4] for r in self.slots}
+    def ask_tool_position(self,d):
+        """새 직경일 때 새 T코드를 넣을 위치를 묻는다 → 고른 Tool 번호(0=맨 앞, -1=맨 끝) 또는 None(취소)."""
+        tools=sorted(self.used_tools().items())
+        if not tools: return -1
+        dlg=QDialog(self); dlg.setWindowTitle('새 T코드 위치'); lay=QVBoxLayout(dlg)
+        lay.addWidget(QLabel(f'<b>Ø{d:.4f} mm</b>는 새 직경입니다. 새 T코드를 어느 Tool 밑에 넣을까요?'))
+        cb=QComboBox(); cb.addItem('맨 앞 (T01)',0)
+        for t,dd in tools: cb.addItem(f'T{t:02d}  Ø{dd:.4f}  밑',t)
+        cb.addItem(f'맨 끝 (T{tools[-1][0]+1:02d})',-1)
+        smaller=[t for t,dd in tools if dd<d]                       # 기본값: 직경이 바로 작은 공구 밑 (직경 순서 유지)
+        cb.setCurrentIndex(cb.findData(max(smaller,key=lambda t:self.used_tools()[t])) if smaller else 0); lay.addWidget(cb)
+        info=QLabel(); info.setWordWrap(True); info.setStyleSheet(f'color:{MUTED}'); lay.addWidget(info)
+        def upd():
+            c=cb.currentData(); used=set(self.used_tools())
+            if c==-1: new=max(used)+1; msg=f'새 공구 번호는 T{new:02d}입니다. 기존 번호는 바뀌지 않습니다.'
+            else:
+                new=c+1; after=sorted(t for t in used if t>=new)
+                msg=f'새 공구 번호는 T{new:02d}이고, '+(f'기존 T{after[0]:02d}~T{after[-1]:02d}는 한 칸씩 뒤로 밀립니다 (T{after[0]+1:02d}~T{after[-1]+1:02d}).' if new in used and after else '기존 번호는 바뀌지 않습니다.')
+            info.setText(msg+'\n추가한 홀은 가공 순서에서도 그 Tool 다음에 들어갑니다. (실행 취소 가능)')
+        cb.currentIndexChanged.connect(upd); upd()
+        bb=QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel); bb.accepted.connect(dlg.accept); bb.rejected.connect(dlg.reject); lay.addWidget(bb)
+        return cb.currentData() if dlg.exec() else None
+    def shift_tools(self,start,delta):
+        """T번호 start 이상(delta<0이면 start 초과)을 delta만큼 이동 (홀·슬롯·체크 상태)."""
+        hit=(lambda t:t>=start) if delta>0 else (lambda t:t>start)
+        for h in self.h:
+            if hit(h[3]): h[3]+=delta
+        for r in self.slots:
+            if hit(r[5]): r[5]+=delta
+        self.hl_tools={t+delta if hit(t) else t for t in self.hl_tools}
     def add(self):
         d,ok=QInputDialog.getDouble(self,'홀 추가','홀 직경 (mm):',self.draw_cfg['dia'],0.001,50.0,4)
         if not ok: return
-        t=self.tool_for_diameter(d)
+        if self.draw_mode: self.act_draw.setChecked(False)            # 진행 중이던 추가를 먼저 마무리
+        used=self.used_tools(); t=next((tt for tt,dd in sorted(used.items()) if abs(dd-d)<1e-6),None); ins=None
+        if t is None:                                                  # 새 직경 → 넣을 위치 선택
+            c=self.ask_tool_position(d)
+            if c is None: return
+            if c==-1: t=(max(used)+1) if used else 1; ren=False
+            else:
+                t=c+1; ren=t in used
+                if ren: self.snap(); self.shift_tools(t,1); self.refresh()
+            ins={'tool':t,'renumbered':ren,'start':len(self.h),'end':c==-1}
         if not self.apply_draw_settings(t,d,self.draw_cfg['snap']): return
-        if not self.draw_mode:
-            self.act_draw.setChecked(True)
-            if not self.draw_mode: self.set_draw_mode(True)
-        self.statusBar().showMessage(f'홀 추가: Ø{d:.4f} mm → T{t:02d} ({"기존 공구" if t in self.tool_dia else "새 공구"}) | 도면을 클릭하면 홀이 추가됩니다 | ESC: 종료 후 저장')
+        self.act_draw.setChecked(True)
+        if not self.draw_mode: self.set_draw_mode(True)
+        self.draw_insert=ins
+        self.statusBar().showMessage(f'홀 추가: Ø{d:.4f} mm → T{t:02d} ({"새 공구" if ins else "기존 공구"}) | 도면을 클릭하면 홀이 추가됩니다 | ESC: 종료 후 저장')
     def edit(self):
         r=self.rows()
         if r:
@@ -1281,7 +1322,22 @@ class Window(QMainWindow):
         else: self.clear_hover(); self.finish_draw()
         self.restore_cursor()
     def finish_draw(self):
-        n=self.draw_added; self.draw_added=0
+        n=self.draw_added; self.draw_added=0; ins=getattr(self,'draw_insert',None); self.draw_insert=None
+        if ins:
+            t=ins['tool']
+            if n<=0:
+                if ins['renumbered']:                                   # 홀을 하나도 안 넣었으면 번호를 원래대로
+                    self.shift_tools(t,-1)
+                    if self.history: self.history.pop()
+                    self.refresh()
+                return
+            if not ins['end']:                                          # 새 홀을 가공 순서에서 고른 Tool 다음으로 이동
+                new=[h for i,h in enumerate(self.h) if i>=ins['start'] and h[3]==t]
+                rest=[h for i,h in enumerate(self.h) if not (i>=ins['start'] and h[3]==t)]
+                pos=max((i+1 for i,h in enumerate(rest) if h[3]<t),default=0)
+                moved=rest[:pos]+new+rest[pos:]
+                if moved!=self.h: self.snap(); self.h=moved; self.refresh()
+            self.statusBar().showMessage(f'T{t:02d} 홀 {n:,}개 추가 완료 (가공 순서: T{t-1:02d} 다음)' if not ins['end'] and t>1 else f'T{t:02d} 홀 {n:,}개 추가 완료')
         if n<=0: return
         if QMessageBox.question(self,'드릴 데이터 저장',f'추가한 홀 {n:,}개를 포함한 드릴 데이터(전체 {len(self.h):,}홀)를 지금 저장할까요?\n(나중에는 파일 > 드릴 데이터 저장 또는 위쪽 [드릴 데이터 저장] 버튼)')==QMessageBox.Yes: self.save()
     # ---- 홀 그리기: 도면을 클릭해 홀 생성 ----
