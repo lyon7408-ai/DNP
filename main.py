@@ -268,7 +268,7 @@ def arrow_positions(segs,scale,spacing_px=20.0,budget=6000):
     return out
 
 # ======================= 화면 테마 / 아이콘 =======================
-APP_NAME='PCB DRILL MASTER'; APP_VERSION='2.13'
+APP_NAME='PCB DRILL MASTER'; APP_VERSION='2.14'
 ACCENT='#2f9bff'; BG='#1b1f27'; PANEL='#232833'; PANEL2='#2b313d'; LINE='#3a4150'; TEXT='#d8dee9'; MUTED='#8b95a7'
 QSS=f"""
 * {{ font-family: "Malgun Gothic","Segoe UI","Noto Sans CJK KR",sans-serif; font-size: 9pt; color: {TEXT}; }}
@@ -357,6 +357,10 @@ def make_icon(kind,size=32,color='#d8dee9'):
         pts=[QPointF(6,24),QPointF(13,10),QPointF(20,22),QPointF(27,8)]
         p.drawPolyline(QPolygonF(pts)); p.setBrush(acc); p.setPen(Qt.NoPen)
         for q in pts: p.drawEllipse(q,2.6,2.6)
+    elif kind=='dia':
+        p.drawEllipse(QPointF(9,22),5,5); p.setPen(QPen(acc,2.2)); p.drawPolyline(QPolygonF([QPointF(13,18),QPointF(20,10),QPointF(27,13)]))
+        p.drawLine(QPointF(27,13),QPointF(23,11)); p.drawLine(QPointF(27,13),QPointF(24.5,16.5))
+        p.setBrush(acc); p.setPen(Qt.NoPen); p.drawEllipse(QPointF(20,10),2.4,2.4)
     elif kind=='move':
         for a,b,c in (((16,4),(16,28),0),((4,16),(28,16),1)): p.drawLine(QPointF(*a),QPointF(*b))
         for x,y,dx,dy in ((16,4,0,1),(16,28,0,-1),(4,16,1,0),(28,16,-1,0)):
@@ -460,6 +464,7 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__(); self.setWindowTitle(self.TITLE); self.resize(1360,860)
         self.h=[]; self.original=[]; self.history=[]; self.future=[]; self.path=None; self.over=[]; self.items=[]; self.warnings=[]; self.ov_items=[]; self.auto_mode='off'; self.measuring=False; self.m_a=None; self.m_tmp=[]; self.m_final=[]; self.style_mode='base'; self.show_overlap=False; self.h_tmp=[]; self.card_items=[]; self.arrow_segs=[]; self.arrow_heads=[]; self.draw_added=0; self.tool_count={}; self.tool_dia={}; self.tool_items={}; self.hl_tools=set(); self.hot=set(); self.move_mode=False; self.draw_mode=False; self.erase_mode=False; self.mv=None; self.draw_cfg={'tool':1,'dia':0.3,'snap':0.0}
+        self.dia_shown=None
         self.sel=[]; self._ovl=None; self.slots=[]; self.slot_count={}   # slots: [x1,y1,x2,y2,직경,tool] (G85)
         self.scene=QGraphicsScene(self); self.setAcceptDrops(True); self.view=DrillView(self.scene,self); self.view.setAcceptDrops(True); self.view.viewport().setAcceptDrops(True); self.view.viewport().setMouseTracking(True); self.view.setRenderHint(QPainter.Antialiasing)
         self.view.setDragMode(QGraphicsView.RubberBandDrag); self.view.setFrameShape(QFrame.NoFrame)
@@ -478,7 +483,7 @@ class Window(QMainWindow):
         split=QSplitter(); split.setHandleWidth(1); split.addWidget(left); split.addWidget(self.view); split.addWidget(self.table); split.setSizes([250,1100,360]); split.setStretchFactor(1,1); self.setCentralWidget(split); self.table.setVisible(False)
         menus=[('파일',[('열기',self.load),('겹쳐 보기',self.overlay),('겹쳐 보기 모두 지우기',self.clear_layers),('CSV 가져오기',self.import_csv),('새 데이터',self.new),('드릴 데이터 저장 (다운로드)',self.save),('CSV로 저장',self.save_csv),('PNG 저장',self.png)]),
                ('편집',[('홀 추가 (직경 지정 → 클릭)',self.add),('좌표로 홀 추가...',self.add_by_coord),('선택 홀 수정',self.edit),('삭제',self.delete),('복제',self.duplicate),('실행 취소',self.undo),('다시 실행',self.redo),('미러...',self.mirror_dialog),('홀 그리기 설정...',self.draw_settings)]),
-               ('보기',[('전체 맞춤',self.fit),('이동 모드',lambda:self.view.setDragMode(QGraphicsView.ScrollHandDrag)),('선택 모드',lambda:self.view.setDragMode(QGraphicsView.RubberBandDrag)),('순서 화살표 표시',self.show_order),('직경별 전체 순서 화살표',self.show_diameter),('화살표 지우기',self.clear_overlay)]),
+               ('보기',[('전체 맞춤',self.fit),('이동 모드',lambda:self.view.setDragMode(QGraphicsView.ScrollHandDrag)),('선택 모드',lambda:self.view.setDragMode(QGraphicsView.RubberBandDrag)),('순서 화살표 표시',self.show_order),('화살표 지우기',self.clear_overlay)]),
                ('측정',[('두 홀 거리 측정 (클릭)',self.start_measure),('거리 측정 종료 (ESC)',self.stop_measure),('선택한 두 홀 거리',self.measure_selected),('측정 표시 지우기',self.clear_measure)]),
                ('분석',[('종합 정보',self.show_info),('오류 검사',self.check),('원본 비교',self.compare),('공구별 정렬',self.sort)])]
         view_menu=edit_menu=file_menu=None
@@ -503,8 +508,11 @@ class Window(QMainWindow):
         self.del_key=QShortcut(QKeySequence(Qt.Key_Delete),self); self.del_key.activated.connect(self.delete)   # Delete 키: 선택한 홀 삭제
         self.act_move=QAction('홀 드래그 이동 모드',self); self.act_move.setCheckable(True); self.act_move.toggled.connect(self.set_move_mode); edit_menu.addAction(self.act_move)
         view_menu.addSeparator(); grp=QActionGroup(self); grp.setExclusive(True)
+        self.act_dia=QAction('직경별 가공 순서 모드 (클릭한 홀의 직경 전체 순서 표시)',self); self.act_dia.setCheckable(True); self.act_dia.toggled.connect(self.set_dia_mode)
+        view_menu.insertAction(view_menu.actions()[4],self.act_dia)          # '순서 화살표 표시' 다음 위치
+        self.auto_actions={}
         for label,mode in (('자동 표시 끄기','off'),('선택 시 앞뒤 5홀 자동 표시','nb'),('선택 시 같은 직경 전체 순서 자동 표시','dia')):
-            a=QAction(label,self); a.setCheckable(True); a.setChecked(mode=='off'); a.triggered.connect(lambda checked=False,m=mode:self.set_auto(m)); grp.addAction(a); view_menu.addAction(a)
+            a=QAction(label,self); a.setCheckable(True); a.setChecked(mode=='off'); a.triggered.connect(lambda checked=False,m=mode:self.set_auto(m)); grp.addAction(a); view_menu.addAction(a); self.auto_actions[mode]=a
         view_menu.addSeparator(); g2=QActionGroup(self); g2.setExclusive(True)
         for label,mode in (('홀 표시: 기본','base'),('홀 표시: 양각 (채움, 반투명)','raised'),('홀 표시: 음각 (속 비움)','sunken')):
             a=QAction(label,self); a.setCheckable(True); a.setChecked(mode=='base'); a.triggered.connect(lambda checked=False,m=mode:self.set_style(m)); g2.addAction(a); view_menu.addAction(a)
@@ -525,7 +533,8 @@ class Window(QMainWindow):
         for act,icon,label,tip in ((self.act_erase,'erase','범위 삭제','드래그한 범위의 홀 삭제 (ESC: 종료)'),(self.act_move,'move','홀 이동','선택한 홀을 드래그로 이동 (ESC: 취소)')):
             act.setIcon(make_icon(icon)); act.setIconText(label); act.setToolTip(tip); bar.addAction(act)
         tb('mirror','미러',self.mirror_dialog,'좌우/상하/점대칭 미러'); bar.addSeparator()
-        tb('measure','거리 측정',self.start_measure,'두 홀을 클릭해 거리 측정 (ESC: 종료)'); tb('order','가공 순서',self.show_order,'가공 순서 화살표 표시'); bar.addSeparator()
+        tb('measure','거리 측정',self.start_measure,'두 홀을 클릭해 거리 측정 (ESC: 종료)'); tb('order','가공 순서',self.show_order,'가공 순서 화살표 표시')
+        self.act_dia.setIcon(make_icon('dia')); self.act_dia.setIconText('직경 순서'); self.act_dia.setToolTip('켜고 홀을 클릭하면 그 직경의 전체 가공 순서 표시 · 다른 홀을 클릭하면 바뀜 (다시 누르거나 ESC: 끄기)'); bar.addAction(self.act_dia); bar.addSeparator()
         tb('info','종합 정보',self.show_info,'파일 요약 · 공구별 홀 수 · 오류 검사')
         # --- 상태 표시줄 (CAM 스타일 고정 칸) ---
         sb=self.statusBar(); sb.setSizeGripEnabled(False)
@@ -544,6 +553,7 @@ class Window(QMainWindow):
         if self.mv: return self.cancel_move()
         if self.draw_mode: return self.act_draw.setChecked(False)
         if self.erase_mode: return self.act_erase.setChecked(False)
+        if self.act_dia.isChecked(): return self.act_dia.setChecked(False)
         self.clear_card(); self.clear_hover()
     def wheel(self,e):
         """휠 확대/축소: 커서가 가리킨 곳을 항상 화면 중앙으로 이동 (도면 가장자리·축소 상태에서도).
@@ -844,6 +854,10 @@ class Window(QMainWindow):
         self.view.setUpdatesEnabled(True); sm.blockSignals(False); self.scene.blockSignals(False)
         mode={'base':'기본','raised':'양각','sunken':'음각'}[self.style_mode]
         self.statusBar().showMessage(f'전체 {len(self.h):,} 홀'+self.route_text()+f' | 공구 {len(set(counts)|set(scount))}개 | 표시: {mode}'+(f' | 중첩 홀 {len(hot):,}개 강조' if self.show_overlap else ''))
+        if getattr(self,'act_dia',None) is not None and self.act_dia.isChecked() and getattr(self,'dia_shown',None) is not None:
+            idx=next((i for i,h in enumerate(self.h) if round(h[2],4)==self.dia_shown),None)
+            if idx is not None: QTimer.singleShot(0,lambda i=idx: self.act_dia.isChecked() and i<len(self.h) and self.show_dia_for(i))
+            else: self.dia_shown=None
         self.lbl_count.setText(f'홀 {len(self.h):,}'+self.route_text('  ·  ')+f'  ·  공구 {len(set(counts)|set(scount))}'); self.update_zoom()
     def fit(self):
         r=self.data_rect()
@@ -949,7 +963,19 @@ class Window(QMainWindow):
             if pts:
                 it=self.scene.addPolygon(QPolygonF([QPointF(a,b) for a,b in pts]),QPen(Qt.NoPen),QBrush(col))
                 it.setFlag(QGraphicsItem.ItemIgnoresTransformations); it.setPos(px,py); it.setZValue(11); it.setAcceptedMouseButtons(Qt.NoButton); self.arrow_heads.append(it)
+    def set_dia_mode(self,on):
+        """직경별 가공 순서 모드: 켜져 있는 동안 홀을 클릭할 때마다 그 직경의 전체 가공 순서를 표시 (이전 표시는 지움)."""
+        if on:
+            if self.auto_mode!='off': self.auto_actions['off'].setChecked(True); self.set_auto('off')   # 선택 시 자동 표시와 겹치지 않게
+            self.clear_overlay(); self.dia_shown=None
+            self.statusBar().showMessage('직경별 가공 순서: 홀을 클릭하면 그 직경의 전체 가공 순서를 표시합니다 (다시 누르거나 ESC: 끄기)')
+        else:
+            self.clear_overlay(); self.dia_shown=None; self.statusBar().showMessage('직경별 가공 순서 모드 끔')
+    def show_dia_for(self,b):
+        """홀 b의 직경 전체 가공 순서를 표시 (화면 배율·위치는 그대로)."""
+        self.clear_overlay(); self.show_diameter(rows=[b],quiet=True); self.dia_shown=round(self.h[b][2],4)
     def set_auto(self,mode):
+        if mode!='off' and self.act_dia.isChecked(): self.act_dia.setChecked(False)
         self.auto_mode=mode
         if mode=='off': self.clear_overlay()
         else: self.update_auto()
@@ -1069,7 +1095,9 @@ class Window(QMainWindow):
     def hole_click(self,e):
         if self.measuring: return
         self.clear_card(); self.clear_hover(); ep=e.position(); b=self.pick_hole(self.view.mapToScene(ep.toPoint()))
-        if b is not None: self.text_near(self.card_text(b),ep,self.card_items)
+        if b is None: return
+        if self.act_dia.isChecked(): return self.show_dia_for(b)       # 직경별 가공 순서 모드: 클릭한 홀의 직경 순서로 교체
+        self.text_near(self.card_text(b),ep,self.card_items)
     # ---- 미러 ----
     def apply_mirror(self,axis,base,mode,cx=0.0,cy=0.0,idx=None):
         """axis: x(X값 반전)/y(Y값 반전)/xy(점 대칭), base: center/origin/custom, mode: copy(거울상 추가)/move(대체)."""
