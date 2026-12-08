@@ -4,7 +4,7 @@ from itertools import chain
 from datetime import datetime
 from pathlib import Path
 from PySide6.QtWidgets import *
-from PySide6.QtCore import QSize, QLineF, Qt, QAbstractTableModel, QModelIndex, QItemSelection, QItemSelectionModel, QPointF, QRectF, QPoint, QTimer
+from PySide6.QtCore import QSettings, QSize, QLineF, Qt, QAbstractTableModel, QModelIndex, QItemSelection, QItemSelectionModel, QPointF, QRectF, QPoint, QTimer
 from PySide6.QtGui import QFont, QPixmap, QIcon, QPalette, QPainterPathStroker, QCursor, QColor, QPen, QBrush, QPainter, QAction, QActionGroup, QPolygonF, QPainterPath, QShortcut, QKeySequence
 
 UNIT_MODES={'auto':'자동','mm':'mm (METRIC)','inch':'inch'}
@@ -268,7 +268,7 @@ def arrow_positions(segs,scale,spacing_px=20.0,budget=6000):
     return out
 
 # ======================= 화면 테마 / 아이콘 =======================
-APP_NAME='PCB DRILL MASTER'; APP_VERSION='2.14'
+APP_NAME='PCB DRILL MASTER'; APP_VERSION='2.15'
 ACCENT='#2f9bff'; BG='#1b1f27'; PANEL='#232833'; PANEL2='#2b313d'; LINE='#3a4150'; TEXT='#d8dee9'; MUTED='#8b95a7'
 QSS=f"""
 * {{ font-family: "Malgun Gothic","Segoe UI","Noto Sans CJK KR",sans-serif; font-size: 9pt; color: {TEXT}; }}
@@ -284,6 +284,8 @@ QMenu::separator {{ height: 1px; background: {LINE}; margin: 4px 8px; }}
 QMenu::indicator {{ width: 14px; height: 14px; left: 6px; }}
 QToolBar {{ background: {PANEL}; border: none; border-bottom: 1px solid {LINE}; padding: 3px 6px; spacing: 2px; }}
 QToolBar::separator {{ width: 1px; background: {LINE}; margin: 6px 6px; }}
+QToolBar[orientation="2"] {{ border-bottom: none; border-right: 1px solid {LINE}; padding: 6px 3px; }}
+QToolBar[orientation="2"]::separator {{ height: 1px; width: 26px; margin: 6px 6px; }}
 QToolButton {{ background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 4px 6px; color: {TEXT}; }}
 QToolButton:hover {{ background: {PANEL2}; border-color: {LINE}; }}
 QToolButton:pressed, QToolButton:checked {{ background: #1f4f80; border-color: {ACCENT}; color: white; }}
@@ -374,6 +376,65 @@ def make_icon(kind,size=32,color='#d8dee9'):
 def swatch_icon(color,size=14):
     pm=QPixmap(size,size); pm.fill(Qt.transparent); p=QPainter(pm); p.setRenderHint(QPainter.Antialiasing)
     p.setPen(QPen(QColor(color).lighter(140),1)); p.setBrush(QColor(color)); p.drawEllipse(QRectF(1.5,1.5,size-3,size-3)); p.end(); return QIcon(pm)
+def letter_icon(text,size=32):
+    """그림 아이콘이 없는 메뉴 기능용: 둥근 사각형 안에 첫 글자."""
+    pm=QPixmap(size,size); pm.fill(Qt.transparent); p=QPainter(pm); p.setRenderHint(QPainter.Antialiasing)
+    s=size/32.0; p.scale(s,s); p.setPen(QPen(QColor(MUTED),1.8)); p.setBrush(Qt.NoBrush); p.drawRoundedRect(QRectF(4,4,24,24),6,6)
+    f=QFont(); f.setBold(True); f.setPixelSize(15); p.setFont(f); p.setPen(QColor(TEXT)); p.drawText(QRectF(4,4,24,24),Qt.AlignCenter,(text.strip() or '?')[0]); p.end()
+    return QIcon(pm)
+class ToolbarEditor(QDialog):
+    """도구 모음 편집: 왼쪽(넣을 수 있는 기능) ↔ 오른쪽(도구 모음), 순서·구분선·표시 방식·크기·위치."""
+    SEP='──────── 구분선 ────────'
+    def __init__(self,win):
+        super().__init__(win); self.win=win; self.setWindowTitle('도구 모음 편집'); self.resize(720,560)
+        lay=QVBoxLayout(self); top=QHBoxLayout(); lay.addLayout(top,1)
+        lv=QVBoxLayout(); lv.addWidget(QLabel('<b>넣을 수 있는 기능</b>')); self.avail=QListWidget(); lv.addWidget(self.avail); top.addLayout(lv,1)
+        mid=QVBoxLayout(); mid.addStretch()
+        def btn(t,f,tip):
+            b=QPushButton(t); b.setToolTip(tip); b.clicked.connect(f); mid.addWidget(b); return b
+        btn('추가  →',self.add,'왼쪽에서 고른 기능을 도구 모음에 추가 (더블클릭도 가능)'); btn('←  빼기',self.remove,'도구 모음에서 고른 버튼 빼기 (더블클릭도 가능)')
+        mid.addSpacing(12); btn('▲ 위로',lambda:self.move(-1),'고른 버튼을 앞으로'); btn('▼ 아래로',lambda:self.move(1),'고른 버튼을 뒤로')
+        mid.addSpacing(12); btn('구분선 추가',self.add_sep,'고른 위치 뒤에 구분선 추가'); mid.addSpacing(12); btn('기본값으로',self.reset,'처음 도구 모음으로 되돌리기'); mid.addStretch(); top.addLayout(mid)
+        rv=QVBoxLayout(); rv.addWidget(QLabel('<b>도구 모음</b>  <span style="color:#8b95a7">(끌어서 순서 변경 가능)</span>')); self.cur=QListWidget(); self.cur.setDragDropMode(QAbstractItemView.InternalMove); rv.addWidget(self.cur); top.addLayout(rv,1)
+        form=QFormLayout(); lay.addLayout(form)
+        self.style=QComboBox(); self.style.addItems([t for t,_ in win.TB_STYLES]); self.style.setCurrentIndex(win.tb_style); form.addRow('표시 방식',self.style)
+        self.size=QComboBox(); self.size.addItems([t for t,_ in win.TB_SIZES]); self.size.setCurrentIndex(win.tb_size); form.addRow('아이콘 크기',self.size)
+        self.area=QComboBox(); self.area.addItems([t for t,_ in win.TB_AREAS]); self.area.setCurrentIndex(win.tb_area); form.addRow('위치',self.area)
+        bb=QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel); bb.accepted.connect(self.accept); bb.rejected.connect(self.reject); lay.addWidget(bb)
+        self.avail.itemDoubleClicked.connect(lambda *_: self.add()); self.cur.itemDoubleClicked.connect(lambda *_: self.remove())
+        self.fill(win.tb_items)
+    def item(self,key):
+        if key=='|': it=QListWidgetItem(self.SEP); it.setForeground(QBrush(QColor(MUTED)))
+        else: a=self.win.tb_reg[key]; it=QListWidgetItem(a.icon(),a.iconText()); it.setToolTip(a.toolTip())
+        it.setData(Qt.UserRole,key); return it
+    def fill(self,items):
+        self.cur.clear(); self.avail.clear()
+        for k in items: self.cur.addItem(self.item(k))
+        used=set(items)
+        for k in self.win.tb_reg:
+            if k not in used: self.avail.addItem(self.item(k))
+    def result_items(self): return [self.cur.item(i).data(Qt.UserRole) for i in range(self.cur.count())]
+    def add(self):
+        it=self.avail.currentItem()
+        if it is None: return
+        row=self.cur.currentRow()+1 if self.cur.currentRow()>=0 else self.cur.count()
+        self.cur.insertItem(row,self.item(it.data(Qt.UserRole))); self.cur.setCurrentRow(row); self.avail.takeItem(self.avail.row(it))
+    def remove(self):
+        it=self.cur.currentItem()
+        if it is None: return
+        k=it.data(Qt.UserRole); self.cur.takeItem(self.cur.row(it))
+        if k!='|':
+            keys=list(self.win.tb_reg); pos=keys.index(k); i=0
+            while i<self.avail.count() and keys.index(self.avail.item(i).data(Qt.UserRole))<pos: i+=1
+            self.avail.insertItem(i,self.item(k))
+    def move(self,dr):
+        r=self.cur.currentRow(); n=r+dr
+        if r<0 or not 0<=n<self.cur.count(): return
+        it=self.cur.takeItem(r); self.cur.insertItem(n,it); self.cur.setCurrentRow(n)
+    def add_sep(self):
+        row=self.cur.currentRow()+1 if self.cur.currentRow()>=0 else self.cur.count(); self.cur.insertItem(row,self.item('|')); self.cur.setCurrentRow(row)
+    def reset(self):
+        self.fill(self.win.TB_DEFAULT); self.style.setCurrentIndex(0); self.size.setCurrentIndex(1); self.area.setCurrentIndex(0)
 def apply_theme(app):
     app.setStyle('Fusion')
     pal=QPalette()
@@ -485,14 +546,14 @@ class Window(QMainWindow):
                ('보기',[('전체 맞춤',self.fit),('이동 모드',lambda:self.view.setDragMode(QGraphicsView.ScrollHandDrag)),('선택 모드',lambda:self.view.setDragMode(QGraphicsView.RubberBandDrag)),('순서 화살표 표시',self.show_order),('직경별 전체 순서 화살표',self.show_diameter),('화살표 지우기',self.clear_overlay)]),
                ('측정',[('두 홀 거리 측정 (클릭)',self.start_measure),('거리 측정 종료 (ESC)',self.stop_measure),('선택한 두 홀 거리',self.measure_selected),('측정 표시 지우기',self.clear_measure)]),
                ('분석',[('종합 정보',self.show_info),('오류 검사',self.check),('원본 비교',self.compare),('공구별 정렬',self.sort)])]
-        view_menu=edit_menu=file_menu=None
+        view_menu=edit_menu=file_menu=None; self.menu_acts={}
         for name,actions in menus:
             menu=self.menuBar().addMenu(name)
             if name=='보기': view_menu=menu
             if name=='편집': edit_menu=menu
             if name=='파일': file_menu=menu
             for label,fn in actions:
-                a=QAction(label,self); a.triggered.connect(lambda checked=False,f=fn:f()); menu.addAction(a)
+                a=QAction(label,self); a.triggered.connect(lambda checked=False,f=fn:f()); menu.addAction(a); self.menu_acts[label]=a
         # ---- 읽기 해석 옵션: 단위 / 스텝앤리피트 (바꾸면 현재 파일을 다시 읽음) ----
         self.unit_mode='auto'; self.rep_mode='auto'; self.zero_mode='auto'; file_menu.addSeparator()
         for title,attr,modes in (('단위 지정해서 다시 열기',"unit_mode",UNIT_MODES),('0 생략 방식 지정해서 다시 열기',"zero_mode",ZERO_MODES),('스텝앤리피트 해석 바꿔서 다시 열기',"rep_mode",REP_MODES)):
@@ -503,7 +564,7 @@ class Window(QMainWindow):
         edit_menu.addSeparator()
         self.act_draw=QAction('홀 그리기 모드 (클릭으로 홀 추가)',self); self.act_draw.setCheckable(True); self.act_draw.toggled.connect(self.set_draw_mode); edit_menu.addAction(self.act_draw)
         self.act_erase=QAction('범위 드래그 삭제 모드 (드래그한 범위의 홀 삭제)',self); self.act_erase.setCheckable(True); self.act_erase.toggled.connect(self.set_erase_mode); edit_menu.addAction(self.act_erase)
-        a=QAction('체크한 T코드 삭제',self); a.triggered.connect(lambda checked=False:self.delete_checked_tools()); edit_menu.addAction(a)
+        a=QAction('체크한 T코드 삭제',self); a.triggered.connect(lambda checked=False:self.delete_checked_tools()); edit_menu.addAction(a); self.menu_acts['체크한 T코드 삭제']=a
         self.del_key=QShortcut(QKeySequence(Qt.Key_Delete),self); self.del_key.activated.connect(self.delete)   # Delete 키: 선택한 홀 삭제
         self.act_move=QAction('홀 드래그 이동 모드',self); self.act_move.setCheckable(True); self.act_move.toggled.connect(self.set_move_mode); edit_menu.addAction(self.act_move)
         view_menu.addSeparator(); grp=QActionGroup(self); grp.setExclusive(True)
@@ -518,22 +579,36 @@ class Window(QMainWindow):
         self.act_warp=QAction('휠 확대/축소 시 커서도 화면 중앙으로 이동',self); self.act_warp.setCheckable(True); self.act_warp.setChecked(True); view_menu.addAction(self.act_warp)
         ova=QAction('중첩 홀 빨간색 강조',self); ova.setCheckable(True); ova.toggled.connect(self.set_overlap); view_menu.addAction(ova)
         tba=QAction('홀 목록 표 보기',self); tba.setCheckable(True); tba.toggled.connect(self.table.setVisible); view_menu.addAction(tba)
+        for a in (ova,tba,self.act_draw,self.act_warp): self.menu_acts[a.text()]=a
+        view_menu.addSeparator(); self.view_menu=view_menu
         self.arrow_timer=QTimer(self); self.arrow_timer.setSingleShot(True); self.arrow_timer.setInterval(120); self.arrow_timer.timeout.connect(self.build_arrows)
-        bar=self.addToolBar('도구'); bar.setMovable(False); bar.setIconSize(QSize(22,22)); bar.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-        def tb(icon,label,fn,tip,key=None):
-            a=QAction(make_icon(icon),label,self); a.setToolTip(tip+(f'  ({QKeySequence(key).toString()})' if key else '')); a.triggered.connect(lambda checked=False,f=fn:f())
-            if key: a.setShortcut(key)
-            bar.addAction(a); return a
-        tb('open','열기',self.load,'드릴 파일 열기',QKeySequence.Open); tb('save','저장',self.save,'드릴 데이터 저장 (Excellon)',QKeySequence.Save); bar.addSeparator()
-        tb('undo','실행 취소',self.undo,'실행 취소',QKeySequence.Undo); tb('redo','다시 실행',self.redo,'다시 실행',QKeySequence.Redo); bar.addSeparator()
-        tb('fit','전체 보기',self.fit,'전체 맞춤','F'); bar.addSeparator()
-        tb('add','홀 추가',self.add,'직경 입력 후 도면을 클릭해 홀 추가')
-        for act,icon,label,tip in ((self.act_erase,'erase','범위 삭제','드래그한 범위의 홀 삭제 (ESC: 종료)'),(self.act_move,'move','홀 이동','선택한 홀을 드래그로 이동 (ESC: 취소)')):
-            act.setIcon(make_icon(icon)); act.setIconText(label); act.setToolTip(tip); bar.addAction(act)
-        tb('mirror','미러',self.mirror_dialog,'좌우/상하/점대칭 미러'); bar.addSeparator()
-        tb('measure','거리 측정',self.start_measure,'두 홀을 클릭해 거리 측정 (ESC: 종료)'); tb('order','가공 순서',self.show_order,'가공 순서 화살표 표시')
-        self.act_dia.setIcon(make_icon('dia')); self.act_dia.setIconText('직경 순서'); self.act_dia.setToolTip('선택 시 같은 직경 전체 순서 자동 표시 켜기/끄기 — 홀을 클릭하면 그 직경의 전체 가공 순서 표시, 다른 홀을 클릭하면 바뀜 (보기 메뉴와 연동)'); bar.addAction(self.act_dia); bar.addSeparator()
-        tb('info','종합 정보',self.show_info,'파일 요약 · 공구별 홀 수 · 오류 검사')
+        # ---- 도구 모음: 넣을 수 있는 모든 동작(레지스트리) + 사용자가 고른 배치(설정에 저장) ----
+        self.tb_reg={}          # key -> QAction
+        def tb(key,icon,label,fn,tip,shortcut=None):
+            a=QAction(make_icon(icon),label,self); a.setToolTip(tip+(f'  ({QKeySequence(shortcut).toString()})' if shortcut else '')); a.triggered.connect(lambda checked=False,f=fn:f())
+            if shortcut: a.setShortcut(shortcut)
+            self.tb_reg[key]=a; return a
+        tb('open','open','열기',self.load,'드릴 파일 열기',QKeySequence.Open); tb('save','save','저장',self.save,'드릴 데이터 저장 (Excellon)',QKeySequence.Save)
+        tb('undo','undo','실행 취소',self.undo,'실행 취소',QKeySequence.Undo); tb('redo','redo','다시 실행',self.redo,'다시 실행',QKeySequence.Redo)
+        tb('fit','fit','전체 보기',self.fit,'전체 맞춤','F'); tb('add','add','홀 추가',self.add,'직경 입력 후 도면을 클릭해 홀 추가')
+        for key,act,icon,label,tip in (('erase',self.act_erase,'erase','범위 삭제','드래그한 범위의 홀 삭제 (ESC: 종료)'),('move',self.act_move,'move','홀 이동','선택한 홀을 드래그로 이동 (ESC: 취소)'),
+                                       ('dia',self.act_dia,'dia','직경 순서','선택 시 같은 직경 전체 순서 자동 표시 켜기/끄기 — 홀을 클릭하면 그 직경의 전체 가공 순서 표시, 다른 홀을 클릭하면 바뀜 (보기 메뉴와 연동)')):
+            act.setIcon(make_icon(icon)); act.setIconText(label); act.setToolTip(tip); self.tb_reg[key]=act
+        tb('mirror','mirror','미러',self.mirror_dialog,'좌우/상하/점대칭 미러'); tb('measure','measure','거리 측정',self.start_measure,'두 홀을 클릭해 거리 측정 (ESC: 종료)')
+        tb('order','order','가공 순서',self.show_order,'가공 순서 화살표 표시'); tb('info','info','종합 정보',self.show_info,'파일 요약 · 공구별 홀 수 · 오류 검사')
+        # 메뉴 기능도 도구 모음에 넣을 수 있게 (위 버튼과 같은 기능은 제외)
+        same={'열기','드릴 데이터 저장 (다운로드)','실행 취소','다시 실행','전체 맞춤','홀 추가 (직경 지정 → 클릭)','미러...','두 홀 거리 측정 (클릭)','순서 화살표 표시','종합 정보'}
+        for label,a in self.menu_acts.items():
+            if label in same: continue
+            short=re.sub(r'\s*\(.*?\)','',label).replace('...','').strip()
+            if a.icon().isNull(): a.setIcon(letter_icon(short))
+            a.setIconText(short); a.setToolTip(label); self.tb_reg['m:'+label]=a
+        self.addActions(list(self.tb_reg.values()))            # 도구 모음에서 빼도 단축키는 계속 동작
+        self.bar=QToolBar('도구 모음',self); self.bar.setObjectName('mainToolbar'); self.bar.setMovable(False)
+        self.bar.setContextMenuPolicy(Qt.CustomContextMenu); self.bar.customContextMenuRequested.connect(self.toolbar_menu)
+        self.settings=QSettings('PCBDrillMaster','PCB DRILL MASTER'); self.load_toolbar()
+        a=self.bar.toggleViewAction(); a.setText('도구 모음 보이기'); self.view_menu.addAction(a)
+        a=QAction('도구 모음 편집...',self); a.triggered.connect(lambda checked=False:self.edit_toolbar()); self.view_menu.addAction(a)
         # --- 상태 표시줄 (CAM 스타일 고정 칸) ---
         sb=self.statusBar(); sb.setSizeGripEnabled(False)
         self.lbl_count=QLabel('홀 0'); self.lbl_xy=QLabel('X  —    Y  —'); self.lbl_zoom=QLabel('배율 —'); self.lbl_badge=QLabel('검증용 · CNC 투입 전 원본 대조'); self.lbl_badge.setObjectName('warnBadge')
@@ -541,6 +616,40 @@ class Window(QMainWindow):
         for wdg in (self.lbl_count,self.lbl_xy,self.lbl_zoom,self.lbl_badge): sb.addPermanentWidget(wdg)
         self.esc=QShortcut(QKeySequence(Qt.Key_Escape),self); self.esc.setContext(Qt.WindowShortcut); self.esc.activated.connect(self.on_escape)
         self.statusBar().showMessage('준비'); self.refresh()
+    TB_DEFAULT=['open','save','|','undo','redo','|','fit','|','add','erase','move','mirror','|','measure','order','dia','|','info']
+    TB_STYLES=[('아이콘 + 글자 (아래)',Qt.ToolButtonTextUnderIcon),('아이콘 + 글자 (옆)',Qt.ToolButtonTextBesideIcon),('아이콘만',Qt.ToolButtonIconOnly),('글자만',Qt.ToolButtonTextOnly)]
+    TB_SIZES=[('작게',16),('보통',22),('크게',30)]
+    TB_AREAS=[('위',Qt.TopToolBarArea),('왼쪽',Qt.LeftToolBarArea),('오른쪽',Qt.RightToolBarArea),('아래',Qt.BottomToolBarArea)]
+    def load_toolbar(self):
+        st=self.settings
+        items=st.value('toolbar/items',None)
+        if isinstance(items,str): items=[items]
+        items=[k for k in (items or self.TB_DEFAULT) if k=='|' or k in self.tb_reg] or list(self.TB_DEFAULT)
+        def idx(key,n,default):
+            try: v=int(st.value(key,default)); return v if 0<=v<n else default
+            except Exception: return default
+        self.apply_toolbar(items,idx('toolbar/style',len(self.TB_STYLES),0),idx('toolbar/size',len(self.TB_SIZES),1),idx('toolbar/area',len(self.TB_AREAS),0))
+    def apply_toolbar(self,items,style,size,area,save=False):
+        self.tb_items=list(items); self.tb_style=style; self.tb_size=size; self.tb_area=area
+        b=self.bar; b.clear()
+        for k in items:
+            if k=='|': b.addSeparator()
+            elif k in self.tb_reg: b.addAction(self.tb_reg[k])
+        b.setToolButtonStyle(self.TB_STYLES[style][1]); sz=self.TB_SIZES[size][1]; b.setIconSize(QSize(sz,sz))
+        self.removeToolBar(b); self.addToolBar(self.TB_AREAS[area][1],b); b.show()
+        if save:
+            st=self.settings; st.setValue('toolbar/items',list(items)); st.setValue('toolbar/style',style); st.setValue('toolbar/size',size); st.setValue('toolbar/area',area); st.sync()
+    def toolbar_menu(self,pos):
+        m=QMenu(self); m.addAction('도구 모음 편집...',self.edit_toolbar)
+        a=self.bar.actionAt(pos)
+        if a is not None:
+            key=next((k for k,v in self.tb_reg.items() if v is a),None)
+            if key: m.addAction(f'"{a.iconText()}" 버튼 빼기',lambda k=key: self.apply_toolbar([x for x in self.tb_items if x!=k],self.tb_style,self.tb_size,self.tb_area,save=True))
+        m.addSeparator(); m.addAction('도구 모음 숨기기',lambda: self.bar.setVisible(False))
+        m.exec(self.bar.mapToGlobal(pos))
+    def edit_toolbar(self):
+        d=ToolbarEditor(self)
+        if d.exec(): self.apply_toolbar(d.result_items(),d.style.currentIndex(),d.size.currentIndex(),d.area.currentIndex(),save=True); self.statusBar().showMessage('도구 모음을 바꿨습니다 (다음 실행 때도 유지)')
     def update_coords(self,pos):
         pt=self.view.mapToScene(pos.toPoint()); self.lbl_xy.setText(f'X {pt.x():10.3f}   Y {-pt.y():10.3f}  mm')
     def update_zoom(self):
