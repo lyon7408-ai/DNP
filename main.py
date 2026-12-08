@@ -200,7 +200,7 @@ def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto'):
             D=abs(conv(m[3],n)*unit)
             if D<=0: raise ValueError(f'{n}: 원형 가공 지름이 0')
             slots.append([cx,cy,cx,cy,tools[tool],tool,D]); x,y=cx,cy       # 7번째 값 = 원 지름 (슬롯과 같은 목록에 보관)
-            w('circle','원형 가공(G84)은 지름 X#의 원을 공구 중심이 따라가는 것으로 표시 (가공 폭 = 지름 ± 공구 반지름) · 장비 보정 설정에 따라 실제 완성 지름이 다를 수 있음 — CAM과 대조')
+            w('circle','원형 가공(G84): X# 값을 완성 구멍 지름으로 표시 (점선 = 공구 중심 경로, 지름 X# − 공구) · CAM의 구멍 크기와 대조')
             continue
         if re.search(r'G8\d',s): raise ValueError(f'{n}: G84/G85 외 슬롯/루트 명령({s[:20]})은 지원하지 않음 — 로드 중단')
         if re.fullmatch(r'(?:X[+-]?(?:\d+\.?\d*|\.\d+))?(?:Y[+-]?(?:\d+\.?\d*|\.\d+))?',s):
@@ -778,16 +778,13 @@ class Window(QMainWindow):
             y0=min(y0,min(h[1] for h in H)-r); y1=max(y1,max(h[1] for h in H)+r)
         for S in [self.slots]+[L.get('slots',[]) for L in self.over]:
             for q in S:
-                a,b,c,e,d=q[:5]; r=d/2+(q[6]/2 if len(q)>6 else 0); x0=min(x0,a-r,c-r); x1=max(x1,a+r,c+r); y0=min(y0,b-r,e-r); y1=max(y1,b+r,e+r)
+                a,b,c,e,d=q[:5]; r=(q[6]/2 if len(q)>6 else d/2); x0=min(x0,a-r,c-r); x1=max(x1,a+r,c+r); y0=min(y0,b-r,e-r); y1=max(y1,b+r,e+r)
         if x0==math.inf: return QRectF()
         return QRectF(x0,-y1,x1-x0,y1-y0)   # 씬에서는 Y가 뒤집혀 있음
     def route_path(self,r):
         """슬롯(6개 값) 또는 원형 가공(7개 값, 마지막=원 지름)의 가공 영역 모양."""
-        if len(r)>6:                                   # 원형 가공: 바깥 원(지름+공구)과 안쪽 원(지름-공구) 사이의 고리
-            c=QPainterPath(); c.setFillRule(Qt.OddEvenFill); ro=(r[6]+r[4])/2; ri=(r[6]-r[4])/2
-            c.addEllipse(QPointF(r[0],-r[1]),ro,ro)
-            if ri>0: c.addEllipse(QPointF(r[0],-r[1]),ri,ri)
-            return c
+        if len(r)>6:                                   # 원형 가공: G84 X# = 완성 구멍 지름 → 그 지름의 원
+            c=QPainterPath(); c.addEllipse(QPointF(r[0],-r[1]),r[6]/2,r[6]/2); return c
         return self.slot_path(*r[:5])
     def route_counts(self):
         ns=sum(1 for r in self.slots if len(r)==6); return ns,len(self.slots)-ns
@@ -828,7 +825,11 @@ class Window(QMainWindow):
         scount={}
         for q in self.slots:     # 슬롯/원형: 선택/편집 대상이 아니므로 data(0) 없음, Tool 강조에는 포함(번호 -1)
             d,t=q[4],q[5]; pen,brush=self.tool_style(t); it=self.scene.addPath(self.route_path(q),pen,brush); it.setAcceptedMouseButtons(Qt.NoButton)
-            if len(q)>6: it.setToolTip(f'원형 가공(G84)  T{t:02d}\n중심 X {q[0]:.4f}  Y {q[1]:.4f}\n원 지름 {q[6]:.4f} mm · 공구 Ø{d:.4f}\n가공 외경 약 {q[6]+d:.4f} / 내경 약 {max(q[6]-d,0):.4f}')
+            if len(q)>6:
+                it.setToolTip(f'원형 가공(G84)  T{t:02d}\n중심 X {q[0]:.4f}  Y {q[1]:.4f}\n완성 지름 Ø{q[6]:.4f} mm\n공구 Ø{d:.4f} · 공구 중심 경로 Ø{max(q[6]-d,0):.4f}')
+                dp=QPen(QColor('#ffffff')); dp.setCosmetic(True); dp.setStyle(Qt.DashLine); dp.setWidthF(1.0)   # 공구 중심 경로 (점선)
+                pr=max(q[6]-d,0)/2
+                if pr>0: e=self.scene.addEllipse(q[0]-pr,-q[1]-pr,2*pr,2*pr,dp); e.setAcceptedMouseButtons(Qt.NoButton); e.setZValue(0.5)
             titems.setdefault(t,[]).append((-1,it)); scount[t]=scount.get(t,0)+1; diam.setdefault(t,d)
         for i,(x,y,d,t) in enumerate(self.h):
             key=(t,i in hot)
