@@ -75,6 +75,32 @@ def _choose_rep(blocks,ref):
     elif win[2]!=lose[2]: why='배치가 더 촘촘한 쪽'
     else: why='두 해석 결과가 같음'
     return mode,why
+def read_text_any(path):
+    raw=Path(path).read_bytes()
+    for enc in ('utf-8-sig','cp949','latin-1'):
+        try: return raw.decode(enc)
+        except UnicodeDecodeError: pass
+    return raw.decode('latin-1','replace')
+def is_report(path):
+    """드릴 리포트(공구 사용 내역서) 여부: 'Drill Usage' 표 또는 [항목] : 값 머리글."""
+    try: t=read_text_any(path)[:20000]
+    except Exception: return False
+    return bool(re.search(r'Drill\s+Usage',t,re.I)) or len(re.findall(r'^\s*\[[^\]]+\]\s*:',t,re.M))>=3
+def parse_report(path):
+    """드릴 리포트 → {'meta':[(항목,값)], 'tools':{T:(직경,홀수,비고)}, 'total':int|None, 'name':파일명}. 좌표는 없음."""
+    meta=[]; tools={}; total=None; in_tbl=False
+    for line in read_text_any(path).splitlines():
+        s=line.strip()
+        m=re.match(r'^\[([^\]]+)\]\s*:\s*(.*)$',s)
+        if m: meta.append((m[1].strip(),m[2].strip())); continue
+        if re.match(r'Drill\s+Usage',s,re.I): in_tbl=True; continue
+        m=re.match(r'Totals?\s*:\s*([\d,]+)',s,re.I)
+        if m: total=int(m[1].replace(',','')); continue
+        if in_tbl:
+            m=re.match(r'^T?(\d+)\s+([\d.]+)\s+([\d,]+)\s*(.*)$',s)
+            if m: tools[int(m[1])]=(float(m[2]),int(m[3].replace(',','')),m[4].strip())
+    if not tools and not meta: raise ValueError('드릴 리포트 형식을 알 수 없습니다')
+    return {'meta':meta,'tools':tools,'total':total,'name':Path(path).name}
 def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto'):
     """Excellon 파서. (holes, warnings) 반환. 해석이 불확실하면 조용히 넘기지 않고 에러 또는 경고.
     unit_mode: auto(선언 우선, 없으면 추정)/mm/inch — 파일 선언보다 우선.  rep_mode: auto/abs/cum — M02 반복이 2회 이상일 때."""
@@ -268,7 +294,7 @@ def arrow_positions(segs,scale,spacing_px=20.0,budget=6000):
     return out
 
 # ======================= 화면 테마 / 아이콘 =======================
-APP_NAME='PCB DRILL MASTER'; APP_VERSION='2.16'
+APP_NAME='PCB DRILL MASTER'; APP_VERSION='2.17'
 ACCENT='#2f9bff'; BG='#1b1f27'; PANEL='#232833'; PANEL2='#2b313d'; LINE='#3a4150'; TEXT='#d8dee9'; MUTED='#8b95a7'
 QSS=f"""
 * {{ font-family: "Malgun Gothic","Segoe UI","Noto Sans CJK KR",sans-serif; font-size: 9pt; color: {TEXT}; }}
@@ -525,7 +551,7 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__(); self.setWindowTitle(self.TITLE); self.resize(1360,860)
         self.h=[]; self.original=[]; self.history=[]; self.future=[]; self.path=None; self.over=[]; self.items=[]; self.warnings=[]; self.ov_items=[]; self.auto_mode='off'; self.measuring=False; self.m_a=None; self.m_tmp=[]; self.m_final=[]; self.style_mode='base'; self.show_overlap=False; self.h_tmp=[]; self.card_items=[]; self.arrow_segs=[]; self.arrow_heads=[]; self.draw_added=0; self.tool_count={}; self.tool_dia={}; self.tool_items={}; self.hl_tools=set(); self.hot=set(); self.move_mode=False; self.draw_mode=False; self.erase_mode=False; self.mv=None; self.draw_cfg={'tool':1,'dia':0.3,'snap':0.0}
-        self.draw_insert=None
+        self.draw_insert=None; self.report=None
         self.sel=[]; self._ovl=None; self.slots=[]; self.slot_count={}   # slots: [x1,y1,x2,y2,직경,tool] (G85)
         self.scene=QGraphicsScene(self); self.setAcceptDrops(True); self.view=DrillView(self.scene,self); self.view.setAcceptDrops(True); self.view.viewport().setAcceptDrops(True); self.view.viewport().setMouseTracking(True); self.view.setRenderHint(QPainter.Antialiasing)
         self.view.setDragMode(QGraphicsView.RubberBandDrag); self.view.setFrameShape(QFrame.NoFrame)
@@ -542,11 +568,11 @@ class Window(QMainWindow):
         lv.addLayout(btns); left.setMinimumWidth(230)
         self.table.setAlternatingRowColors(True); self.table.verticalHeader().setVisible(False); self.table.horizontalHeader().setStretchLastSection(True)
         split=QSplitter(); split.setHandleWidth(1); split.addWidget(left); split.addWidget(self.view); split.addWidget(self.table); split.setSizes([250,1100,360]); split.setStretchFactor(1,1); self.setCentralWidget(split); self.table.setVisible(False)
-        menus=[('파일',[('열기',self.load),('겹쳐 보기',self.overlay),('겹쳐 보기 모두 지우기',self.clear_layers),('CSV 가져오기',self.import_csv),('새 데이터',self.new),('드릴 데이터 저장 (다운로드)',self.save),('CSV로 저장',self.save_csv),('PNG 저장',self.png)]),
+        menus=[('파일',[('열기',self.load),('겹쳐 보기',self.overlay),('겹쳐 보기 모두 지우기',self.clear_layers),('CSV 가져오기',self.import_csv),('드릴 리포트 불러오기 (대조용)',self.open_report),('새 데이터',self.new),('드릴 데이터 저장 (다운로드)',self.save),('CSV로 저장',self.save_csv),('PNG 저장',self.png)]),
                ('편집',[('홀 추가 (직경 지정 → 클릭)',self.add),('좌표로 홀 추가...',self.add_by_coord),('선택 홀 수정',self.edit),('삭제',self.delete),('복제',self.duplicate),('실행 취소',self.undo),('다시 실행',self.redo),('미러...',self.mirror_dialog),('홀 그리기 설정...',self.draw_settings)]),
                ('보기',[('전체 맞춤',self.fit),('이동 모드',lambda:self.view.setDragMode(QGraphicsView.ScrollHandDrag)),('선택 모드',lambda:self.view.setDragMode(QGraphicsView.RubberBandDrag)),('순서 화살표 표시',self.show_order),('직경별 전체 순서 화살표',self.show_diameter),('화살표 지우기',self.clear_overlay)]),
                ('측정',[('두 홀 거리 측정 (클릭)',self.start_measure),('거리 측정 종료 (ESC)',self.stop_measure),('선택한 두 홀 거리',self.measure_selected),('측정 표시 지우기',self.clear_measure)]),
-               ('분석',[('종합 정보',self.show_info),('오류 검사',self.check),('원본 비교',self.compare),('공구별 정렬',self.sort)])]
+               ('분석',[('종합 정보',self.show_info),('오류 검사',self.check),('원본 비교',self.compare),('드릴 리포트 대조',self.show_report),('공구별 정렬',self.sort)])]
         view_menu=edit_menu=file_menu=None; self.menu_acts={}
         for name,actions in menus:
             menu=self.menuBar().addMenu(name)
@@ -743,10 +769,67 @@ class Window(QMainWindow):
         p,_=QFileDialog.getOpenFileName(self,'드릴 파일 열기','','All (*)')   # 확장자가 제각각이라 항상 모든 파일 표시
         if p: self.load_path(p)
     def load_path(self,p):
+        if is_report(p): return self.load_report(p)
         try:
             h,w,sl=parse(p,self.unit_mode,self.rep_mode,self.zero_mode); self.snap(); self.h=h; self.slots=sl; self.original=[r[:] for r in h]; self.path=Path(p); self.over=[]; self.warnings=w
             self.setWindowTitle(f'{self.TITLE} — {Path(p).name}'); self.refresh(); self.fit(); self.show_info()
+            if self.report: self.show_report()                         # 리포트가 있으면 새 데이터와 바로 대조
         except Exception as e: self.error(e)
+    # ---- 드릴 리포트(공구 사용 내역서): 좌표가 없으므로 드릴 데이터와 공구별 직경·홀 수 대조용 ----
+    def open_report(self):
+        p,_=QFileDialog.getOpenFileName(self,'드릴 리포트 불러오기','','All (*)')
+        if p: self.load_report(p)
+    def load_report(self,p):
+        try: self.report=parse_report(p)
+        except Exception as e: return self.error(f'드릴 리포트를 읽을 수 없습니다: {e}')
+        self.fill_legend(); self.statusBar().showMessage(f'드릴 리포트 불러옴: {self.report["name"]} (공구 {len(self.report["tools"])}개) — 좌표가 없는 파일이라 도면은 바뀌지 않음, 드릴 데이터와 대조')
+        self.show_report()
+    def clear_report(self):
+        self.report=None; self.fill_legend(); self.statusBar().showMessage('드릴 리포트 대조 해제')
+    def report_rows(self):
+        """[(T, 리포트직경, 데이터직경, 리포트홀수, 데이터홀수, 결과, 비고)]."""
+        rp=self.report['tools']; cnt={}; dia={}
+        for h in self.h: cnt[h[3]]=cnt.get(h[3],0)+1; dia.setdefault(h[3],h[2])
+        for r in self.slots: cnt[r[5]]=cnt.get(r[5],0)+1; dia.setdefault(r[5],r[4])
+        rows=[]
+        for t in sorted(set(rp)|set(cnt)):
+            rs,rh,rm=rp.get(t,(None,None,''))
+            ds=dia.get(t); dh=cnt.get(t)
+            if not self.h and not self.slots: res='데이터 없음'
+            elif rs is None: res='리포트에 없음'
+            elif ds is None: res='데이터에 없음'
+            else:
+                bad=[]
+                if abs(rs-ds)>0.0015: bad.append('직경')
+                if rh!=dh: bad.append('홀 수')
+                res='일치' if not bad else ' · '.join(bad)+' 다름'
+            rows.append((t,rs,ds,rh,dh,res,rm))
+        return rows
+    def show_report(self):
+        if not self.report: return self.error('드릴 리포트를 먼저 불러오세요 (파일 > 드릴 리포트 불러오기)')
+        R=self.report; rows=self.report_rows(); has=bool(self.h or self.slots)
+        ok=sum(1 for r in rows if r[5]=='일치'); bad=[r for r in rows if r[5] not in ('일치','데이터 없음')]
+        d=QDialog(self); d.setWindowTitle(f'드릴 리포트 대조 — {R["name"]}'); d.resize(860,760); lay=QVBoxLayout(d)
+        lay.addWidget(QLabel('<b>리포트 정보</b>  <span style="color:%s">(좌표가 없는 공구 사용 내역서 — 도면은 드릴 데이터로 표시)</span>'%MUTED))
+        meta=QLabel('\n'.join(f'{k} : {v}' for k,v in R['meta']) or '(없음)'); meta.setTextInteractionFlags(Qt.TextSelectableByMouse); lay.addWidget(meta)
+        if has:
+            total=len(self.h)+len(self.slots)
+            msg=f'대조 결과: 공구 {len(rows)}개 중 일치 {ok}개, 다름 {len(bad)}개  ·  홀 합계 리포트 {R["total"] if R["total"] is not None else sum(v[1] for v in R["tools"].values()):,} / 데이터 {total:,}'
+        else: msg='드릴 데이터가 열려 있지 않습니다. 같은 제품의 드릴 데이터를 열면 공구별로 자동 대조합니다.'
+        res=QLabel(f'<b>{msg}</b>'); res.setStyleSheet('color:%s'%('#f5a524' if bad else '#3ccf6e' if has else TEXT)); lay.addWidget(res)
+        tb=QTableWidget(len(rows),7); tb.setHorizontalHeaderLabels(['Tool','리포트 직경','데이터 직경','리포트 홀 수','데이터 홀 수','결과','비고']); tb.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        tb.verticalHeader().setVisible(False); tb.setAlternatingRowColors(True); tb.setSelectionBehavior(QAbstractItemView.SelectRows)
+        fmt=lambda v,f: '—' if v is None else format(v,f)
+        for i,(t,rs,ds,rh,dh,rr,rm) in enumerate(rows):
+            vals=[f'T{t:02d}',fmt(rs,'.3f'),fmt(ds,'.3f'),fmt(rh,','),fmt(dh,','),rr,rm]
+            for j,v in enumerate(vals):
+                it=QTableWidgetItem(v)
+                if j==5 and rr not in ('일치','데이터 없음'): it.setForeground(QBrush(QColor('#f5a524')))
+                if j==5 and rr=='일치': it.setForeground(QBrush(QColor('#3ccf6e')))
+                tb.setItem(i,j,it)
+        hh=tb.horizontalHeader(); hh.setSectionResizeMode(QHeaderView.ResizeToContents); hh.setStretchLastSection(True); lay.addWidget(tb,1)
+        bb=QHBoxLayout(); b1=QPushButton('리포트 대조 해제'); b1.clicked.connect(lambda: (self.clear_report(),d.accept())); bb.addWidget(b1); bb.addStretch()
+        b2=QPushButton('닫기'); b2.clicked.connect(d.accept); bb.addWidget(b2); lay.addLayout(bb); d.exec()
     def set_read_mode(self,attr,mode):
         setattr(self,attr,mode)
         label={'unit_mode':UNIT_MODES,'zero_mode':ZERO_MODES,'rep_mode':REP_MODES}[attr][mode]
@@ -843,7 +926,9 @@ class Window(QMainWindow):
             n=self.tool_count.get(t,0); k=self.slot_count.get(t,0)
             col=self.BASE_COLOR if self.over else QColor.fromHsv((t*67)%360,190,240).name()
             it=QListWidgetItem(swatch_icon(col),f'T{t:02d}   Ø{self.tool_dia.get(t,0):.3f}   {n:,}홀'+(f' + 슬롯·원형 {k:,}' if k else '')); it.setData(Qt.UserRole,t)
-            it.setToolTip(f'T{t:02d}  직경 {self.tool_dia.get(t,0):.4f} mm\n홀 {n:,}개'+(f'\n슬롯·원형 {k:,}개' if k else '')+'\n체크 → 흰색 강조')
+            rp=self.report['tools'].get(t) if self.report else None
+            it.setToolTip(f'T{t:02d}  직경 {self.tool_dia.get(t,0):.4f} mm\n홀 {n:,}개'+(f'\n슬롯·원형 {k:,}개' if k else '')+(f'\n리포트: Ø{rp[0]:.3f} · {rp[1]:,}홀'+(f' · {rp[2]}' if rp[2] else '') if rp else '')+'\n체크 → 흰색 강조')
+            if rp and (abs(rp[0]-self.tool_dia.get(t,0))>0.0015 or rp[1]!=n+k): it.setForeground(QBrush(QColor('#f5a524')))   # 리포트와 다르면 주황
             it.setFlags(it.flags()|Qt.ItemIsUserCheckable); it.setCheckState(Qt.Checked if t in self.hl_tools else Qt.Unchecked); self.info.addItem(it)
         if self.tool_count or self.slot_count: self.legend_note('체크 → 흰색 강조 (여러 개 가능)')
         else: self.legend_note('파일 > 열기 또는 창에 파일을 끌어다 놓으세요')
