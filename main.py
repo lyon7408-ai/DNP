@@ -101,10 +101,12 @@ def parse_report(path):
             if m: tools[int(m[1])]=(float(m[2]),int(m[3].replace(',','')),m[4].strip())
     if not tools and not meta: raise ValueError('드릴 리포트 형식을 알 수 없습니다')
     return {'meta':meta,'tools':tools,'total':total,'name':Path(path).name}
-def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto'):
+def depth_key(x,y,d): return (round(x,4),round(y,4),round(d,4))
+def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto',depths=None):
     """Excellon 파서. (holes, warnings) 반환. 해석이 불확실하면 조용히 넘기지 않고 에러 또는 경고.
     unit_mode: auto(선언 우선, 없으면 추정)/mm/inch — 파일 선언보다 우선.  rep_mode: auto/abs/cum — M02 반복이 2회 이상일 때."""
     lines=Path(path).read_text(encoding='utf-8-sig').splitlines()
+    cur_depth=None; hdepth={}; ndepth=0; ever_tool=False; msg_dia=None; npre=0   # G08 깊이 / 공구 지정 전 좌표
     tools={}; holes=[]; slots=[]; warn=[]; unit=None; tool=None; x=y=None
     fmt=None; zero=None; warned=set()
     def w(key,msg):
@@ -174,7 +176,14 @@ def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto'):
         if re.match(r'(M31|M50|M51|M52|M70|M80|M90|R\d*M02|P\d+)',s):
             raise ValueError(f'{n}: 지원하지 않는 반복 명령({s[:20]}) — 로드 중단')
         if s in ('M48','M95','%','M30','M00','G90','G05','G5','ICI,OFF','M09') or re.fullmatch(r'(FMAT,[12]|VER,\d+)',s): continue
-        if re.match(r'M(47|97|98|45),',s): continue                       # 메시지 문구
+        if re.match(r'M(47|97|98|45),',s):                                 # 메시지 문구 (D#: 공구 지정 전 홀의 직경 단서)
+            m=re.search(r'[,:]D(\d*\.?\d+)',s)
+            if m: msg_dia=float(m[1])
+            continue
+        m=re.fullmatch(r'G0?8(?:\s*Z([+-]?[\d.]+))?',s)                       # G08 Z# = 깊이 제어 가공 시작, G09 = 끝
+        if m: cur_depth=('Z'+m[1]) if m[1] else 'Z?'; ndepth+=1; continue
+        if re.fullmatch(r'G0?9',s): cur_depth=None; continue
+        if s in ('M06','M6'): continue                                    # 공구 교환
         if re.match(r'(BT|UP|DN),',s) or s=='/0' or s.startswith('Z,'):
             w(s[:3],f'{n}: 장비 전용 헤더({s[:12]}) 무시됨'); continue
         if re.fullmatch(r'G9[34]',s): w(s,f'{n}: {s} 의미 미확인 — 무시함(좌표 영향 여부 확인 필요)'); continue
@@ -200,6 +209,7 @@ def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto'):
             if params and not all(k in 'XY' for k in keys): raise ValueError(f'{n}: 지원하지 않는 공구 명령 {s}')
             if rec is not None: raise ValueError(f'{n}: 패턴 정의 중 공구 변경')
             tool=None if t==0 else t
+            if tool is not None: ever_tool=True
             if tool is not None and tool not in tools: raise ValueError(f'{n}: 정의되지 않은 공구 T{t}')
             if not params: continue
             s=m[2].replace(' ','')                                     # 공구 선택 + 좌표 (예: T01X1.0Y2.0) → 아래 좌표 처리로
@@ -230,14 +240,17 @@ def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto'):
             continue
         if re.search(r'G8\d',s): raise ValueError(f'{n}: G84/G85 외 슬롯/루트 명령({s[:20]})은 지원하지 않음 — 로드 중단')
         if re.fullmatch(r'(?:X[+-]?(?:\d+\.?\d*|\.\d+))?(?:Y[+-]?(?:\d+\.?\d*|\.\d+))?',s):
-            if tool is None: raise ValueError(f'{n}: 공구 선택 없이 좌표')
+            if tool is None and ever_tool: raise ValueError(f'{n}: 공구 선택 없이 좌표')
             need_unit(n)
             for a,v in re.findall(r'([XY])([+-]?[\d.]+)',s):
                 val=conv(v,n)*unit
                 if a=='X': x=val
                 else: y=val
             if x is None or y is None: raise ValueError(f'{n}: 초기 XY 누락')
-            holes.append([x,y,tools[tool],tool])
+            if tool is None:                                              # 공구 지정 전(헤더 앞) 좌표 → 끝에서 별도 공구로 배정
+                holes.append(('PRE',x,y)); npre+=1; continue
+            hh=[x,y,tools[tool],tool]; holes.append(hh)
+            if cur_depth: hdepth[id(hh)]=cur_depth
             if rec is not None: rec.append((x,y))
             else: free.append((x,y))
         else: raise ValueError(f'{n}: 지원하지 않는 명령 {s}')
@@ -255,13 +268,25 @@ def parse(path,unit_mode='auto',rep_mode='auto',zero_mode='auto'):
     for b in blocks:
         b['mode']=(mmode if len(b['offs'])>1 else 'abs'); b['D']=_rep_D(b['offs'],b['mode'])
     if blocks: w('sr','스텝앤리피트 전개됨 (원점 기준 미러 후 오프셋) — CAM의 홀 수·패널 위치와 대조하세요')
+    pre_t=pre_d=None
+    if npre:
+        pre_t=max([0]+list(tools)+[r[5] for r in slots])+1
+        pre_d=(msg_dia*unit if unit else msg_dia) if msg_dia else 1.0
+        warn.append(f'공구 지정 전(M48 헤더 앞) 좌표 {npre}개 → T{pre_t:02d} Ø{pre_d:.3f}로 표시'+(' (앞 메시지의 D 값 기준)' if msg_dia else ' (직경 정보 없음 — 임시 1.0)')+' · 저장 시 이 공구로 기록됨')
     out=[]
     for h in holes:
-        if isinstance(h,tuple):
+        if isinstance(h,tuple) and h[0]=='PRE': out.append([h[1],h[2],pre_d,pre_t])
+        elif isinstance(h,tuple):
             _,b,i=h; dx,dy,mx,my=b['D'][i]; d=tools[b['tool']]
             out.extend([(-px if mx else px)+dx,(-py if my else py)+dy,d,b['tool']] for px,py in b['pat'])
         else: out.append(h)
     holes=out
+    if hdepth:
+        nd=sum(1 for h in holes if id(h) in hdepth)
+        warn.append(f'깊이 제어 가공(G08 Z…~G09) {ndepth}구간, 홀 {nd:,}개 — 홀 정보에 깊이 표시, 저장 시 G08/G09로 다시 기록 (이동·미러한 홀은 깊이 정보가 빠짐)')
+        if depths is not None:
+            for h in holes:
+                if id(h) in hdepth: depths[depth_key(h[0],h[1],h[2])]=hdepth[id(h)]
     ns=sum(1 for r in slots if len(r)==6); nc=len(slots)-ns
     if ns: warn.append(f'슬롯(G85) {ns:,}개 읽음')
     if nc: warn.append(f'원형 가공(G84) {nc:,}개 읽음')
@@ -294,7 +319,7 @@ def arrow_positions(segs,scale,spacing_px=20.0,budget=6000):
     return out
 
 # ======================= 화면 테마 / 아이콘 =======================
-APP_NAME='PCB DRILL MASTER'; APP_VERSION='2.18'
+APP_NAME='PCB DRILL MASTER'; APP_VERSION='2.19'
 ACCENT='#2f9bff'; BG='#1b1f27'; PANEL='#232833'; PANEL2='#2b313d'; LINE='#3a4150'; TEXT='#d8dee9'; MUTED='#8b95a7'
 QSS=f"""
 * {{ font-family: "Malgun Gothic","Segoe UI","Noto Sans CJK KR",sans-serif; font-size: 9pt; color: {TEXT}; }}
@@ -551,7 +576,7 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__(); self.setWindowTitle(self.TITLE); self.resize(1360,860)
         self.h=[]; self.original=[]; self.history=[]; self.future=[]; self.path=None; self.over=[]; self.items=[]; self.warnings=[]; self.ov_items=[]; self.auto_mode='off'; self.measuring=False; self.m_a=None; self.m_tmp=[]; self.m_final=[]; self.style_mode='base'; self.show_overlap=False; self.h_tmp=[]; self.card_items=[]; self.arrow_segs=[]; self.arrow_heads=[]; self.draw_added=0; self.tool_count={}; self.tool_dia={}; self.tool_items={}; self.hl_tools=set(); self.hot=set(); self.move_mode=False; self.draw_mode=False; self.erase_mode=False; self.mv=None; self.draw_cfg={'tool':1,'dia':0.3,'snap':0.0}
-        self.draw_insert=None; self.report=None
+        self.draw_insert=None; self.report=None; self.depth_map={}   # depth_map: depth_key(x,y,d) -> 'Z…' (G08 깊이 제어)
         self.sel=[]; self._ovl=None; self.slots=[]; self.slot_count={}   # slots: [x1,y1,x2,y2,직경,tool] (G85)
         self.scene=QGraphicsScene(self); self.setAcceptDrops(True); self.view=DrillView(self.scene,self); self.view.setAcceptDrops(True); self.view.viewport().setAcceptDrops(True); self.view.viewport().setMouseTracking(True); self.view.setRenderHint(QPainter.Antialiasing)
         self.view.setDragMode(QGraphicsView.RubberBandDrag); self.view.setFrameShape(QFrame.NoFrame)
@@ -720,9 +745,9 @@ class Window(QMainWindow):
     @staticmethod
     def unpack(a):
         it=iter(a); return [[x,y,d,int(t)] for x,y,d,t in zip(it,it,it,it)]
-    def state(self): return (self.pack(self.h),self.original,self.path,self.over,self.warnings,[r[:] for r in self.slots])
+    def state(self): return (self.pack(self.h),self.original,self.path,self.over,self.warnings,[r[:] for r in self.slots],self.depth_map)
     def restore(self,s):
-        h,self.original,self.path,self.over,self.warnings,sl=s; self.h=self.unpack(h); self.slots=[r[:] for r in sl]
+        h,self.original,self.path,self.over,self.warnings,sl,self.depth_map=s; self.h=self.unpack(h); self.slots=[r[:] for r in sl]
         self.setWindowTitle(f'{self.TITLE} — {self.path.name}' if self.path else self.TITLE)
     def snap(self):
         self.history.append(self.state()); del self.history[:-self.MAX_HISTORY]; self.future.clear()
@@ -741,7 +766,7 @@ class Window(QMainWindow):
         sc={}
         for r in self.slots:
             d,t=r[4],r[5]; e=tools.setdefault(t,[0,set()]); e[1].add(round(d,4)); sc[t]=sc.get(t,0)+1
-        summary=f'파일: {self.path.name if self.path else "(없음)"}\n총 홀 수: {n:,}'+''.join(f'  + {lab} {k:,}개' for lab,k in zip(('슬롯(G85)','원형 가공(G84)'),self.route_counts()) if k)+f'\n공구 종류: {len(tools)}개\n'+rng
+        summary=f'파일: {self.path.name if self.path else "(없음)"}\n총 홀 수: {n:,}'+''.join(f'  + {lab} {k:,}개' for lab,k in zip(('슬롯(G85)','원형 가공(G84)'),self.route_counts()) if k)+(f'\n깊이 제어(G08) 홀: {sum(1 for h in self.h if self.depth_of(h)):,}개' if self.depth_map else '')+f'\n공구 종류: {len(tools)}개\n'+rng
         rows=[(f'T{t:02d}',' / '.join(f'{d:.4f}' for d in sorted(e[1])),f'{e[0]:,}'+(f'  (+슬롯/원형 {sc[t]:,})' if t in sc else '')) for t,e in sorted(tools.items())]
         errs,warns=self.split_issues(self.issue_items())
         issue_text=(f'오류 {len(errs):,}건 (저장 차단) / 경고 {len(warns):,}건 (확인 후 저장 가능)\n'+'\n'.join((errs+warns)[:100])) if errs or warns else '문제 없음 (중복 좌표 / 비정상 값 / 공구 직경 불일치 검사 통과)\n※ 외곽·장비 적합성은 검사하지 않음'
@@ -771,7 +796,7 @@ class Window(QMainWindow):
     def load_path(self,p):
         if is_report(p): return self.load_report(p)
         try:
-            h,w,sl=parse(p,self.unit_mode,self.rep_mode,self.zero_mode); self.snap(); self.h=h; self.slots=sl; self.original=[r[:] for r in h]; self.path=Path(p); self.over=[]; self.warnings=w
+            dm={}; h,w,sl=parse(p,self.unit_mode,self.rep_mode,self.zero_mode,depths=dm); self.snap(); self.h=h; self.slots=sl; self.depth_map=dm; self.nodepth_keys={depth_key(*q[:3]) for q in h if depth_key(*q[:3]) not in dm} if dm else set(); self.original=[r[:] for r in h]; self.path=Path(p); self.over=[]; self.warnings=w
             self.setWindowTitle(f'{self.TITLE} — {Path(p).name}'); self.refresh(); self.fit(); self.show_info()
             if self.report: self.show_report()                         # 리포트가 있으면 새 데이터와 바로 대조
         except Exception as e: self.error(e)
@@ -862,7 +887,7 @@ class Window(QMainWindow):
         elif shift: self.overlay_path(str(pp))
         else: self.load_path(str(pp))
         if len(paths)>1: self.statusBar().showMessage(f'파일 {len(paths)}개 중 첫 번째({pp.name})만 열었습니다')
-    def new(self): self.snap(); self.h=[]; self.slots=[]; self.original=[]; self.path=None; self.over=[]; self.warnings=[]; self.setWindowTitle(self.TITLE); self.refresh()
+    def new(self): self.snap(); self.h=[]; self.slots=[]; self.depth_map={}; self.original=[]; self.path=None; self.over=[]; self.warnings=[]; self.setWindowTitle(self.TITLE); self.refresh()
     def import_csv(self):
         p,_=QFileDialog.getOpenFileName(self,'CSV','','CSV (*.csv)')
         if p: self.import_csv_path(p)
@@ -1309,13 +1334,16 @@ class Window(QMainWindow):
         if b is None and not ov: return
         parts=[]
         if b is not None:
-            x,y,d,t=self.h[b]; parts.append(('[기준] ' if ov else '')+f'T{t:02d} · {self.tool_count.get(t,0):,}홀\n#{b+1}   X {x:.4f}   Y {y:.4f}')
+            x,y,d,t=self.h[b]; dz=self.depth_of(self.h[b]); parts.append(('[기준] ' if ov else '')+f'T{t:02d} · {self.tool_count.get(t,0):,}홀'+(f' · 깊이 {dz}' if dz else '')+f'\n#{b+1}   X {x:.4f}   Y {y:.4f}')
         parts+=[self.overlay_card_text(k,j,short=True) for k,j in ov]
         self.text_near('\n'.join(parts),ep,self.h_tmp)
+    def depth_of(self,h): return self.depth_map.get(depth_key(h[0],h[1],h[2])) if self.depth_map else None
     def card_text(self,b):
         x,y,d,t=self.h[b]; n=len(self.h); hyp=math.hypot
         order=sum(1 for h in self.h[:b+1] if h[3]==t)
         L=[f'#{b+1} / {n:,}',f'T{t:02d}   Ø{d:.4f} mm',f'X {x:.6f}',f'Y {y:.6f}',f'공구 내 순번 {order:,} / {self.tool_count.get(t,0):,}']
+        dz=self.depth_of(self.h[b])
+        if dz: L.insert(2,f'깊이 제어(G08) {dz}')
         L.append(f'앞 #{b}   거리 {hyp(x-self.h[b-1][0],y-self.h[b-1][1]):.4f} mm' if b>0 else '앞 홀 없음 (첫 홀)')
         L.append(f'뒤 #{b+2}   거리 {hyp(x-self.h[b+1][0],y-self.h[b+1][1]):.4f} mm' if b<n-1 else '뒤 홀 없음 (마지막 홀)')
         ov=[j for j,h in enumerate(self.h) if j!=b and hyp(x-h[0],y-h[1])<(d+h[2])/2-1e-6]
@@ -1660,11 +1688,22 @@ class Window(QMainWindow):
         if not p: return
         if not Path(p).suffix: p+='.drl'
         if Path(p).exists(): return self.error('기존 파일 덮어쓰기 금지: 새 이름을 사용하세요')
+        if self.depth_map:                                   # 깊이 제어 파일: 깊이를 잃는 홀이 있으면 확인
+            lost=sum(1 for h in self.h if not self.depth_of(h) and depth_key(h[0],h[1],h[2]) not in getattr(self,'nodepth_keys',set()))   # 원래 깊이 없던 홀은 제외
+            if lost and QMessageBox.question(self,'깊이 정보 확인',f'깊이 제어(G08) 정보가 없는 홀 {lost:,}개가 있습니다 (추가·이동·미러한 홀 등).\n이 홀은 깊이 지정 없이 일반 드릴로 기록됩니다. 저장할까요?')!=QMessageBox.Yes: return
         tools={r[5]:r[4] for r in self.slots}; tools.update({h[3]:h[2] for h in self.h})
-        lines=['M48','METRIC']+[f'T{t:02d}C{d:.9f}' for t,d in sorted(tools.items())]+['%','G90']; prev=None
-        for x,y,d,t in self.h:
-            if t!=prev: lines.append(f'T{t:02d}'); prev=t
+        lines=['M48','METRIC']+[f'T{t:02d}C{d:.9f}' for t,d in sorted(tools.items())]+['%','G90']; prev=None; cz=None
+        for h in self.h:
+            x,y,d,t=h; z=self.depth_of(h)
+            if t!=prev:
+                if cz: lines.append('G09'); cz=None
+                lines.append(f'T{t:02d}'); prev=t
+            if z!=cz:                                          # 깊이 구간: G08Z… ~ G09
+                if cz: lines.append('G09')
+                if z: lines.append(f'G08{z}' if z!='Z?' else 'G08')
+                cz=z
             lines.append(f'X{x:.9f}Y{y:.9f}')
+        if cz: lines.append('G09')
         for q in self.slots:          # 슬롯은 G85, 원형 가공은 G84로 홀 뒤에 기록
             a,b,c,e,d,t=q[:6]
             if t!=prev: lines.append(f'T{t:02d}'); prev=t
