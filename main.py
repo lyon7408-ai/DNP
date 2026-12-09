@@ -294,7 +294,7 @@ def arrow_positions(segs,scale,spacing_px=20.0,budget=6000):
     return out
 
 # ======================= 화면 테마 / 아이콘 =======================
-APP_NAME='PCB DRILL MASTER'; APP_VERSION='2.17'
+APP_NAME='PCB DRILL MASTER'; APP_VERSION='2.18'
 ACCENT='#2f9bff'; BG='#1b1f27'; PANEL='#232833'; PANEL2='#2b313d'; LINE='#3a4150'; TEXT='#d8dee9'; MUTED='#8b95a7'
 QSS=f"""
 * {{ font-family: "Malgun Gothic","Segoe UI","Noto Sans CJK KR",sans-serif; font-size: 9pt; color: {TEXT}; }}
@@ -1021,8 +1021,8 @@ class Window(QMainWindow):
         add=self.scene.addEllipse; sel_flag=QGraphicsItem.ItemIsSelectable; items=self.items; titems=self.tool_items
         for k,L in enumerate(layers):      # 겹쳐 보기 파일: 파일마다 다른 색, 기준 위에 표시
             pen,brush=self.make_style(QColor(L['color']),layer=True)
-            for x,y,d,t in L['holes']:
-                it=add(x-d/2,-y-d/2,d,d,pen,brush); it.setZValue(1+k); it.setAcceptedMouseButtons(Qt.NoButton)
+            for j,(x,y,d,t) in enumerate(L['holes']):
+                it=add(x-d/2,-y-d/2,d,d,pen,brush); it.setZValue(1+k); it.setAcceptedMouseButtons(Qt.NoButton); it.setData(1,(k,j))   # 클릭/호버 정보용
             for q in L.get('slots',[]):
                 it=self.scene.addPath(self.route_path(q),pen,brush); it.setZValue(1+k); it.setAcceptedMouseButtons(Qt.NoButton)
         scount={}
@@ -1304,9 +1304,14 @@ class Window(QMainWindow):
     def clear_card(self): self._rm(self.card_items)
     def hover_move(self,e):
         if self.card_items or (e.buttons() & Qt.LeftButton): return
-        self._rm(self.h_tmp); ep=e.position(); b=self.pick_hole(self.view.mapToScene(ep.toPoint()))
-        if b is None: return
-        x,y,d,t=self.h[b]; self.text_near(f'T{t:02d} · {self.tool_count.get(t,0):,}홀\n#{b+1}   X {x:.4f}   Y {y:.4f}',ep,self.h_tmp)
+        self._rm(self.h_tmp); ep=e.position(); pt=self.view.mapToScene(ep.toPoint()); b=self.pick_hole(pt)
+        ov=self.pick_overlay(pt) if self.over else []
+        if b is None and not ov: return
+        parts=[]
+        if b is not None:
+            x,y,d,t=self.h[b]; parts.append(('[기준] ' if ov else '')+f'T{t:02d} · {self.tool_count.get(t,0):,}홀\n#{b+1}   X {x:.4f}   Y {y:.4f}')
+        parts+=[self.overlay_card_text(k,j,short=True) for k,j in ov]
+        self.text_near('\n'.join(parts),ep,self.h_tmp)
     def card_text(self,b):
         x,y,d,t=self.h[b]; n=len(self.h); hyp=math.hypot
         order=sum(1 for h in self.h[:b+1] if h[3]==t)
@@ -1318,8 +1323,13 @@ class Window(QMainWindow):
         return '\n'.join(L)
     def hole_click(self,e):
         if self.measuring: return
-        self.clear_card(); self.clear_hover(); ep=e.position(); b=self.pick_hole(self.view.mapToScene(ep.toPoint()))
-        if b is not None: self.text_near(self.card_text(b),ep,self.card_items)
+        self.clear_card(); self.clear_hover(); ep=e.position(); pt=self.view.mapToScene(ep.toPoint()); b=self.pick_hole(pt)
+        ov=self.pick_overlay(pt) if self.over else []
+        if b is None and not ov: return
+        parts=[]
+        if b is not None: parts.append(('[기준] '+(self.path.name if self.path else '현재 데이터')+'\n' if ov else '')+self.card_text(b))
+        parts+=[self.overlay_card_text(k,j) for k,j in ov]
+        self.text_near('\n─────────────\n'.join(parts),ep,self.card_items)
     # ---- 미러 ----
     def apply_mirror(self,axis,base,mode,cx=0.0,cy=0.0,idx=None):
         """axis: x(X값 반전)/y(Y값 반전)/xy(점 대칭), base: center/origin/custom, mode: copy(거울상 추가)/move(대체)."""
@@ -1532,6 +1542,30 @@ class Window(QMainWindow):
             d=math.hypot(self.h[i][0]-pt.x(),-self.h[i][1]-pt.y())
             if d<=bd: best,bd=i,d
         return best
+    def pick_overlay(self,pt):
+        """커서 근처의 겹쳐 보기 홀 → 레이어마다 가장 가까운 것 [(k,j)] (레이어 순)."""
+        r=12.0/(abs(self.view.transform().m11()) or 1.0); best={}
+        for it in self.scene.items(QRectF(pt.x()-r,pt.y()-r,2*r,2*r)):
+            v=it.data(1)
+            if not v: continue
+            k,j=v
+            if k>=len(self.over) or j>=len(self.over[k]['holes']): continue
+            h=self.over[k]['holes'][j]; d=math.hypot(h[0]-pt.x(),-h[1]-pt.y())
+            if d<=r and (k not in best or d<best[k][1]): best[k]=(j,d)
+        return [(k,best[k][0]) for k in sorted(best)]
+    def overlay_card_text(self,k,j,short=False):
+        L0=self.over[k]; H=L0['holes']; x,y,d,t=H[j]; n=len(H); hyp=math.hypot
+        head=f'[겹침{k+1}] {L0["name"]}'
+        if short: return f'{head}\nT{t:02d}   #{j+1}   X {x:.4f}   Y {y:.4f}'
+        cnt=sum(1 for h in H if h[3]==t); order=sum(1 for h in H[:j+1] if h[3]==t)
+        out=[head,f'#{j+1} / {n:,}',f'T{t:02d}   Ø{d:.4f} mm',f'X {x:.6f}',f'Y {y:.6f}',f'공구 내 순번 {order:,} / {cnt:,}']
+        out.append(f'앞 #{j}   거리 {hyp(x-H[j-1][0],y-H[j-1][1]):.4f} mm' if j>0 else '앞 홀 없음 (첫 홀)')
+        out.append(f'뒤 #{j+2}   거리 {hyp(x-H[j+1][0],y-H[j+1][1]):.4f} mm' if j<n-1 else '뒤 홀 없음 (마지막 홀)')
+        if self.h:                                                     # 기준 데이터와 비교: 가장 가까운 홀
+            i=min(range(len(self.h)),key=lambda i:(self.h[i][0]-x)**2+(self.h[i][1]-y)**2); b=self.h[i]
+            out.append(f'기준 데이터 가장 가까운 홀: #{i+1} T{b[3]:02d} Ø{b[2]:.4f}')
+            out.append(f'  거리 {hyp(b[0]-x,b[1]-y):.4f} mm   ΔX {x-b[0]:+.4f}   ΔY {y-b[1]:+.4f}')
+        return '\n'.join(out)
     @staticmethod
     def dist_info(a,b):
         dx=abs(a[0]-b[0]); dy=abs(a[1]-b[1]); return dx,dy,math.hypot(dx,dy)
